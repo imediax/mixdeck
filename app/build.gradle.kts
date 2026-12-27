@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
@@ -19,10 +21,6 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-    ndk {
-      abiFilters += listOf("arm64-v8a", "x86_64")
-    }
-
     externalNativeBuild {
       cmake {
         cppFlags += listOf("-std=c++20", "-O3")
@@ -38,10 +36,52 @@ android {
     }
   }
 
+  val keystorePropsFile = rootProject.file("keystore.properties")
+  val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+      keystorePropsFile.inputStream().use { load(it) }
+    }
+  }
+  val releaseStoreFile = keystoreProps.getProperty("storeFile")
+    ?: System.getenv("MIXDECK_KEYSTORE_PATH")
+  val releaseStorePassword = keystoreProps.getProperty("storePassword")
+    ?: System.getenv("MIXDECK_KEYSTORE_PASSWORD")
+  val releaseKeyAlias = keystoreProps.getProperty("keyAlias")
+    ?: System.getenv("MIXDECK_KEY_ALIAS")
+  val releaseKeyPassword = keystoreProps.getProperty("keyPassword")
+    ?: System.getenv("MIXDECK_KEY_PASSWORD")
+
+  signingConfigs {
+    if (
+      !releaseStoreFile.isNullOrBlank() &&
+      !releaseStorePassword.isNullOrBlank() &&
+      !releaseKeyAlias.isNullOrBlank() &&
+      !releaseKeyPassword.isNullOrBlank() &&
+      file(releaseStoreFile).exists()
+    ) {
+      create("release") {
+        storeFile = file(releaseStoreFile)
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+      }
+    }
+  }
+
   buildTypes {
+    debug {
+      ndk {
+        abiFilters += listOf("arm64-v8a", "x86_64")
+      }
+    }
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      ndk {
+        abiFilters += listOf("arm64-v8a")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfig = signingConfigs.findByName("release")
     }
   }
 
