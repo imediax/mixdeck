@@ -3,12 +3,14 @@ package com.mixdeck.dj.ui
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mixdeck.dj.analysis.TrackAnalysisCoordinator
 import com.mixdeck.dj.audio.DjEngineController
 import com.mixdeck.dj.data.TrackRepository
 import com.mixdeck.dj.model.BrowserFolderItem
 import com.mixdeck.dj.model.CrossfaderCurve
 import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DjSessionState
+import com.mixdeck.dj.model.FolderAnalysisProgress
 import com.mixdeck.dj.model.FolderRoot
 import com.mixdeck.dj.model.PitchRange
 import com.mixdeck.dj.model.SyncMode
@@ -39,12 +41,15 @@ data class FolderBrowserUiState(
 class DjViewModel @Inject constructor(
     private val engine: DjEngineController,
     private val repository: TrackRepository,
+    private val analysisCoordinator: TrackAnalysisCoordinator,
 ) : ViewModel() {
 
     val session: StateFlow<DjSessionState> = engine.session
 
     val folderRoots: StateFlow<List<FolderRoot>> = repository.folderRoots
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val folderAnalysisProgress: StateFlow<FolderAnalysisProgress> = analysisCoordinator.folderProgress
 
     private val _browser = MutableStateFlow(FolderBrowserUiState())
     val browser: StateFlow<FolderBrowserUiState> = _browser.asStateFlow()
@@ -108,6 +113,13 @@ class DjViewModel @Inject constructor(
         }
     }
 
+    fun analyzeCurrentFolder() {
+        val current = _browser.value.breadcrumbs.lastOrNull() ?: return
+        analysisCoordinator.analyzeFolderBatch(current.uriString) {
+            navigateToFolder(current, resetBreadcrumbs = false)
+        }
+    }
+
     fun navigateToRootList() {
         _browser.update { it.copy(breadcrumbs = emptyList(), subfolders = emptyList(), tracks = emptyList(), error = null) }
     }
@@ -121,12 +133,20 @@ class DjViewModel @Inject constructor(
     }
 
     fun loadTrackToDeck(deckId: DeckId, track: TrackMetadata) {
-        engine.loadTrack(deckId, track)
+        engine.loadTrack(deckId, track) { enrichedTrack, pcmFile, _ ->
+            analysisCoordinator.analyzeDeckTrackAsync(deckId, enrichedTrack, pcmFile)
+        }
         closeBrowser()
     }
 
     fun togglePlayPause(deckId: DeckId) = engine.togglePlayPause(deckId)
+    fun onCueDown(deckId: DeckId) = engine.onCueDown(deckId)
+    fun onCueUp(deckId: DeckId) = engine.onCueUp(deckId)
     fun seekFrame(deckId: DeckId, frame: Long) = engine.seekFrame(deckId, frame)
+    fun setScratchState(deckId: DeckId, touching: Boolean, velocity: Float) =
+        engine.setScratchState(deckId, touching, velocity)
+    fun setPitchBend(deckId: DeckId, nudge: Float) = engine.setPitchBend(deckId, nudge)
+
     fun setTempoSlider(deckId: DeckId, value: Float) = engine.setTempoSlider(deckId, value)
     fun cyclePitchRange(deckId: DeckId) {
         val current = session.value.deck(deckId).pitchRange
@@ -144,10 +164,8 @@ class DjViewModel @Inject constructor(
     fun setMasterDeck(deckId: DeckId) = engine.setMasterDeck(deckId)
     fun setSyncMode(mode: SyncMode) = engine.setSyncMode(mode)
     fun toggleSync(deckId: DeckId) = engine.toggleSync(deckId)
+    fun updateBeatGrid(deckId: DeckId, bpm: Double, downbeatFrame: Long, saveToDb: Boolean) =
+        engine.updateBeatGridLive(deckId, bpm, downbeatFrame, saveToDb)
+    fun resetAutoBeatGrid(deckId: DeckId) = analysisCoordinator.reanalyzeAutoBeatGrid(deckId)
     fun clearStatusMessage() = engine.postStatus(null)
-
-    override fun onCleared() {
-        super.onCleared()
-        // Keep engine alive during configuration changes; MainActivity handles real exit.
-    }
 }

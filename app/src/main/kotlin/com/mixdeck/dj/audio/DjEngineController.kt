@@ -256,6 +256,71 @@ class DjEngineController @Inject constructor(
         updateForegroundServiceState()
     }
 
+    private val cuePreviewActive = booleanArrayOf(false, false)
+
+    fun onCueDown(deckId: DeckId) {
+        val deck = _session.value.deck(deckId)
+        if (deck.track == null || deck.isLoading) return
+        if (deck.isPlaying) {
+            // Standard DJ CUE: tap while playing returns to cue point and pauses
+            nativeEngine.setCuePreview(deckId.index, false)
+            cuePreviewActive[deckId.index] = false
+            updateDeck(deckId) { it.copy(isPlaying = false, playheadFrame = it.cueFrame) }
+            updateForegroundServiceState()
+        } else {
+            val nearCue = kotlin.math.abs(deck.playheadFrame - deck.cueFrame) <= (AudioConstants.SAMPLE_RATE / 20)
+            if (nearCue) {
+                // Hold to preview from cue point
+                cuePreviewActive[deckId.index] = true
+                nativeEngine.setCuePreview(deckId.index, true)
+                updateDeck(deckId) { it.copy(isPlaying = true) }
+            } else {
+                // Set new cue point at current paused position
+                nativeEngine.setCueFrame(deckId.index, deck.playheadFrame)
+                updateDeck(deckId) { it.copy(cueFrame = it.playheadFrame) }
+            }
+        }
+    }
+
+    fun onCueUp(deckId: DeckId) {
+        if (cuePreviewActive[deckId.index]) {
+            cuePreviewActive[deckId.index] = false
+            nativeEngine.setCuePreview(deckId.index, false)
+            updateDeck(deckId) { it.copy(isPlaying = false, playheadFrame = it.cueFrame) }
+            updateForegroundServiceState()
+        }
+    }
+
+    fun setScratchState(deckId: DeckId, touching: Boolean, velocityRatio: Float) {
+        nativeEngine.setScratchState(deckId.index, touching, velocityRatio)
+    }
+
+    fun setPitchBend(deckId: DeckId, nudgeRatio: Float) {
+        nativeEngine.setPitchBend(deckId.index, nudgeRatio)
+    }
+
+    fun updateBeatGridLive(deckId: DeckId, newBpm: Double, newDownbeatFrame: Long, saveToDb: Boolean) {
+        val deck = _session.value.deck(deckId)
+        val clampedBpm = newBpm.coerceIn(40.0, 260.0)
+        val clampedDownbeat = newDownbeatFrame.coerceAtLeast(0L)
+        val grid = BeatGrid(bpm = clampedBpm, downbeatFrame = clampedDownbeat, isUserEdited = true)
+        nativeEngine.setBeatGrid(deckId.index, clampedBpm, clampedDownbeat)
+        updateDeck(deckId) {
+            it.copy(
+                beatGrid = grid,
+                effectiveBpm = clampedBpm * it.effectiveRatio.toDouble(),
+                track = it.track?.copy(bpm = clampedBpm, downbeatFrame = clampedDownbeat, isUserEditedGrid = true),
+            )
+        }
+        if (saveToDb) {
+            val hash = deck.track?.trackHash ?: return
+            appScope.launch {
+                repository.updateBeatGrid(hash, clampedBpm, clampedDownbeat, isUserEdited = true)
+                postStatus("Deck ${deckId.name} grid saved (${"%.2f".format(clampedBpm)} BPM)")
+            }
+        }
+    }
+
     fun seekFrame(deckId: DeckId, frame: Long) {
         val deck = _session.value.deck(deckId)
         val clamped = frame.coerceIn(0L, (deck.totalFrames - 1L).coerceAtLeast(0L))
