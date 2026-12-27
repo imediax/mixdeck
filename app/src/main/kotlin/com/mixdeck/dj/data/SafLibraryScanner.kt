@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.mixdeck.dj.model.BrowserFolderItem
 import com.mixdeck.dj.model.TrackMetadata
@@ -22,6 +23,14 @@ data class FolderScanResult(
 class SafLibraryScanner @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
+    private val childProjection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+    )
+
     fun persistTreePermission(treeUri: Uri): String {
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
         context.contentResolver.takePersistableUriPermission(treeUri, flags)
@@ -31,74 +40,103 @@ class SafLibraryScanner @Inject constructor(
 
     fun scanFolder(folderUriString: String, recursive: Boolean = false): FolderScanResult {
         val uri = Uri.parse(folderUriString)
-        val root = DocumentFile.fromTreeUri(context, uri)
-            ?: return FolderScanResult(emptyList(), emptyList())
-        if (!root.canRead()) {
-            throw SecurityException("Folder access expired or denied. Please re-select folder.")
-        }
+        val parentDocId = resolveDocumentId(uri)
+            ?: throw SecurityException("Invalid folder URI. Please re-select folder.")
 
         val subfolders = mutableListOf<BrowserFolderItem>()
         val tracks = mutableListOf<TrackMetadata>()
 
-        val children = root.listFiles().sortedBy { it.name?.lowercase(Locale.US) ?: "" }
-        for (child in children) {
-            if (child.isDirectory) {
-                subfolders += BrowserFolderItem(
-                    uriString = child.uri.toString(),
-                    name = child.name ?: "Subfolder",
-                )
-                if (recursive) {
-                    val nested = scanFolderRecursive(child, folderUriString)
-                    tracks += nested
-                }
-            } else if (child.isFile && isSupportedAudio(child)) {
-                buildTrackMetadata(child, folderUriString)?.let { tracks += it }
-            }
-        }
+        queryChildren(uri, parentDocId, folderUriString, recursive, subfolders, tracks)
+        subfolders.sortBy { it.name.lowercase(Locale.US) }
+        tracks.sortBy { it.title.lowercase(Locale.US) }
         return FolderScanResult(subfolders, tracks)
     }
 
     fun scanAllAudioRecursive(folderUriString: String): List<TrackMetadata> {
         val uri = Uri.parse(folderUriString)
-        val root = DocumentFile.fromTreeUri(context, uri) ?: return emptyList()
-        if (!root.canRead()) return emptyList()
-        return scanFolderRecursive(root, folderUriString)
+        val parentDocId = resolveDocumentId(uri) ?: return emptyList()
+        val tracks = mutableListOf<TrackMetadata>()
+        queryChildren(uri, parentDocId, folderUriString, recursive = true, subfolders = null, tracks = tracks)
+        return tracks
     }
 
-    private fun scanFolderRecursive(dir: DocumentFile, rootFolderUri: String): List<TrackMetadata> {
-        val results = mutableListOf<TrackMetadata>()
-        for (child in dir.listFiles()) {
-            if (child.isDirectory) {
-                results += scanFolderRecursive(child, rootFolderUri)
-            } else if (child.isFile && isSupportedAudio(child)) {
-                buildTrackMetadata(child, rootFolderUri)?.let { results += it }
+    private fun resolveDocumentId(uri: Uri): String? = try {
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            DocumentsContract.getDocumentId(uri)
+        } else {
+            DocumentsContract.getTreeDocumentId(uri)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun queryChildren(
+        treeUri: Uri,
+        parentDocId: String,
+        rootFolderUri: String,
+        recursive: Boolean,
+        subfolders: MutableList<BrowserFolderItem>?,
+        tracks: MutableList<TrackMetadata>,
+    ) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val cursor = try {
+            context.contentResolver.query(childrenUri, childProjection, null, null, null)
+        } catch (se: SecurityException) {
+            throw SecurityException("Folder access expired or denied. Please re-select folder.", se)
+        } ?: return
+
+        cursor.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+            while (c.moveToNext()) {
+                if (idIdx < 0) continue
+                val childDocId = c.getString(idIdx) ?: continue
+                val name = if (nameIdx >= 0) c.getString(nameIdx) ?: continue else continue
+                val mime = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "" else ""
+                val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                val modified = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
+
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    subfolders?.add(BrowserFolderItem(uriString = childUri.toString(), name = name))
+                    if (recursive) {
+                        queryChildren(treeUri, childDocId, rootFolderUri, true, subfolders = null, tracks = tracks)
+                    }
+                } else if (isSupportedAudio(name, mime)) {
+                    tracks += buildTrackMetadata(childUri, name, size, modified, rootFolderUri)
+                }
             }
         }
-        return results
     }
 
-    private fun isSupportedAudio(file: DocumentFile): Boolean {
-        val name = file.name?.lowercase(Locale.US) ?: return false
-        val mime = file.type?.lowercase(Locale.US) ?: ""
-        return name.endsWith(".mp3") || name.endsWith(".wav") ||
-            mime == "audio/mpeg" || mime == "audio/wav" || mime == "audio/x-wav"
+    private fun isSupportedAudio(name: String, mime: String): Boolean {
+        val lowerName = name.lowercase(Locale.US)
+        val lowerMime = mime.lowercase(Locale.US)
+        return lowerName.endsWith(".mp3") || lowerName.endsWith(".wav") ||
+            lowerMime == "audio/mpeg" || lowerMime == "audio/wav" || lowerMime == "audio/x-wav"
     }
 
-    private fun buildTrackMetadata(file: DocumentFile, folderUri: String): TrackMetadata? {
-        val uriStr = file.uri.toString()
-        val displayName = file.name ?: return null
-        val size = file.length()
-        val modified = file.lastModified()
+    private fun buildTrackMetadata(
+        uri: Uri,
+        displayName: String,
+        size: Long,
+        modified: Long,
+        folderUri: String,
+    ): TrackMetadata {
+        val uriStr = uri.toString()
         val hash = computeTrackHash(uriStr, size, modified)
 
         var title = displayName.substringBeforeLast('.')
         var artist = ""
         var durationMs = 0L
-        var id3Bpm: Double? = null
 
         val mmr = MediaMetadataRetriever()
         try {
-            mmr.setDataSource(context, file.uri)
+            mmr.setDataSource(context, uri)
             mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
                 ?.takeIf { it.isNotBlank() }?.let { title = it.trim() }
             mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
@@ -120,7 +158,6 @@ class SafLibraryScanner @Inject constructor(
             fileSizeBytes = size,
             lastModifiedMs = modified,
             folderUri = folderUri,
-            bpm = id3Bpm,
         )
     }
 

@@ -76,10 +76,37 @@ class TrackRepository @Inject constructor(
         trackAnalysisDao.upsert(entity)
     }
 
-    suspend fun updateBeatGrid(trackHash: String, bpm: Double, downbeatFrame: Long, isUserEdited: Boolean) =
-        withContext(ioDispatcher) {
+    suspend fun updateBeatGrid(
+        trackHash: String,
+        bpm: Double,
+        downbeatFrame: Long,
+        isUserEdited: Boolean,
+        fallbackTrack: TrackMetadata? = null,
+    ) = withContext(ioDispatcher) {
+        val existing = trackAnalysisDao.getByHash(trackHash)
+        if (existing != null) {
             trackAnalysisDao.updateBeatGrid(trackHash, bpm, downbeatFrame, isUserEdited)
+        } else if (fallbackTrack != null) {
+            trackAnalysisDao.upsert(
+                TrackAnalysisEntity(
+                    trackHash = trackHash,
+                    uriString = fallbackTrack.uriString,
+                    title = fallbackTrack.title,
+                    artist = fallbackTrack.artist,
+                    durationMs = fallbackTrack.durationMs,
+                    fileSizeBytes = fallbackTrack.fileSizeBytes,
+                    lastModifiedMs = fallbackTrack.lastModifiedMs,
+                    bpm = bpm,
+                    downbeatFrame = downbeatFrame,
+                    isUserEditedGrid = isUserEdited,
+                    camelotKey = fallbackTrack.camelotKey,
+                    musicalKey = fallbackTrack.musicalKey,
+                    peaksFilePath = fallbackTrack.peaksFilePath,
+                    analyzedAtMs = System.currentTimeMillis(),
+                ),
+            )
         }
+    }
 
     suspend fun getHotCues(trackHash: String): List<HotCue?> = withContext(ioDispatcher) {
         val rows = hotCueDao.getForTrack(trackHash)

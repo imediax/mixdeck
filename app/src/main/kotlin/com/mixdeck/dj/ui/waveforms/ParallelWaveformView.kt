@@ -107,7 +107,7 @@ fun ParallelWaveformStack(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (compact) 86.dp else 118.dp)
+                .height(if (compact) 64.dp else 118.dp)
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)

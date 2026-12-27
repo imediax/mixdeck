@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,6 +71,9 @@ import com.mixdeck.dj.ui.fx.LiveFxPanel
 import com.mixdeck.dj.ui.mixer.LandscapeCenterMixer
 import com.mixdeck.dj.ui.mixer.PortraitMixerPanel
 import com.mixdeck.dj.ui.pads.PerformancePadsPanel
+import com.mixdeck.dj.ui.stems.DualDeckStemPanel
+import com.mixdeck.dj.ui.stems.SingleDeckStemPanel
+import com.mixdeck.dj.ui.stems.StemModelSetupSheet
 import com.mixdeck.dj.ui.theme.MixDeckColors
 import com.mixdeck.dj.ui.waveforms.ParallelWaveformStack
 
@@ -96,6 +100,8 @@ fun DjMainScreen(
     val browserState by viewModel.browser.collectAsStateWithLifecycle()
     val folderRoots by viewModel.folderRoots.collectAsStateWithLifecycle()
     val folderProgress by viewModel.folderAnalysisProgress.collectAsStateWithLifecycle()
+    val stemModelState by viewModel.stemModelState.collectAsStateWithLifecycle()
+    val showStemModelSheet by viewModel.showStemModelSheet.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -156,6 +162,16 @@ fun DjMainScreen(
         onDismiss = viewModel::closeBrowser,
         onAnalyzeFolder = viewModel::analyzeCurrentFolder,
         isAnalyzingFolder = folderProgress.isRunning,
+    )
+
+    StemModelSetupSheet(
+        visible = showStemModelSheet,
+        modelState = stemModelState,
+        onDownload = viewModel::downloadStemModel,
+        onCancelDownload = viewModel::cancelStemDownload,
+        onImportUri = viewModel::importStemModel,
+        onRemoveModel = viewModel::removeStemModel,
+        onDismiss = viewModel::closeStemModelSheet,
     )
 }
 
@@ -297,9 +313,17 @@ private fun PortraitLayout(
                     )
                 }
                 PortraitTab.STEMS -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("AI Stem Separation loads in Milestone 4", color = MixDeckColors.TextMuted, fontSize = 12.sp)
-                    }
+                    DualDeckStemPanel(
+                        deckA = session.deckA,
+                        deckB = session.deckB,
+                        onSplitClick = viewModel::onSplitStemsClick,
+                        onCancelSplit = viewModel::cancelStemSeparation,
+                        onStemGain = viewModel::setStemGain,
+                        onToggleMute = viewModel::toggleStemMute,
+                        onToggleSolo = viewModel::toggleStemSolo,
+                        onAcapella = viewModel::presetAcapella,
+                        onInstrumental = viewModel::presetInstrumental,
+                    )
                 }
             }
         }
@@ -377,7 +401,7 @@ private fun LandscapeLayout(
                     )
                 },
                 modifier = Modifier
-                    .width(156.dp)
+                    .width(176.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(8.dp))
                     .background(MixDeckColors.Surface)
@@ -420,7 +444,7 @@ private fun LandscapeDeckColumn(
                 accent = accent,
                 onScratch = { t, v -> viewModel.setScratchState(deck.id, t, v) },
                 onPitchBend = { viewModel.setPitchBend(deck.id, it) },
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier.size(60.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
@@ -476,9 +500,17 @@ private fun LandscapeDeckColumn(
                     onUpdateGrid = { bpm, db, save -> viewModel.updateBeatGrid(deck.id, bpm, db, save) },
                     onResetAuto = { viewModel.resetAutoBeatGrid(deck.id) },
                 )
-                LandscapeDeckTab.STEMS -> Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                    Text("AI Stems load in Milestone 4", color = MixDeckColors.TextMuted, fontSize = 10.sp)
-                }
+                LandscapeDeckTab.STEMS -> SingleDeckStemPanel(
+                    deck = deck,
+                    deckAccent = accent,
+                    onSplitClick = { viewModel.onSplitStemsClick(deck.id) },
+                    onCancelSplit = { viewModel.cancelStemSeparation(deck.id) },
+                    onStemGain = { s, g -> viewModel.setStemGain(deck.id, s, g) },
+                    onToggleMute = { s -> viewModel.toggleStemMute(deck.id, s) },
+                    onToggleSolo = { s -> viewModel.toggleStemSolo(deck.id, s) },
+                    onAcapella = { viewModel.presetAcapella(deck.id) },
+                    onInstrumental = { viewModel.presetInstrumental(deck.id) },
+                )
             }
         }
     }
@@ -740,6 +772,9 @@ private fun TopAppHeader(
                         .padding(horizontal = 7.dp, vertical = 4.dp),
                 )
             }
+        }
+        IconButton(onClick = viewModel::openStemModelSheet, modifier = Modifier.size(if (compact) 28.dp else 32.dp)) {
+            Icon(Icons.Default.Settings, contentDescription = "Stem Model Settings", tint = MixDeckColors.TextSecondary, modifier = Modifier.size(18.dp))
         }
     }
     HorizontalDivider(color = MixDeckColors.Divider)

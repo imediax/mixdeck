@@ -304,33 +304,55 @@ fun LandscapeCenterMixer(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .padding(4.dp),
+            .padding(horizontal = 4.dp, vertical = 3.dp),
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            RotaryKnob(deckA.eqHigh, "HI", MixDeckColors.DeckA, { onEqChange(DeckId.A, deckA.eqLow, deckA.eqMid, it) }, { onEqChange(DeckId.A, deckA.eqLow, deckA.eqMid, 0.5f) }, size = 26.dp, killed = deckA.eqHighKill)
-            RotaryKnob(deckB.eqHigh, "HI", MixDeckColors.DeckB, { onEqChange(DeckId.B, deckB.eqLow, deckB.eqMid, it) }, { onEqChange(DeckId.B, deckB.eqLow, deckB.eqMid, 0.5f) }, size = 26.dp, killed = deckB.eqHighKill)
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            RotaryKnob(deckA.eqMid, "MID", MixDeckColors.DeckA, { onEqChange(DeckId.A, deckA.eqLow, it, deckA.eqHigh) }, { onEqChange(DeckId.A, deckA.eqLow, 0.5f, deckA.eqHigh) }, size = 26.dp, killed = deckA.eqMidKill)
-            RotaryKnob(deckB.eqMid, "MID", MixDeckColors.DeckB, { onEqChange(DeckId.B, deckB.eqLow, it, deckB.eqHigh) }, { onEqChange(DeckId.B, deckB.eqLow, 0.5f, deckB.eqHigh) }, size = 26.dp, killed = deckB.eqMidKill)
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                RotaryKnob(deckA.eqLow, "LOW", MixDeckColors.DeckA, { onEqChange(DeckId.A, it, deckA.eqMid, deckA.eqHigh) }, { onEqChange(DeckId.A, 0.5f, deckA.eqMid, deckA.eqHigh) }, size = 26.dp, killed = deckA.eqLowKill)
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RotaryKnob(deckA.eqHigh, "HI", MixDeckColors.DeckA, { onEqChange(DeckId.A, deckA.eqLow, deckA.eqMid, it) }, { onEqChange(DeckId.A, deckA.eqLow, deckA.eqMid, 0.5f) }, size = 24.dp, killed = deckA.eqHighKill)
+                    RotaryKnob(deckA.eqMid, "MID", MixDeckColors.DeckA, { onEqChange(DeckId.A, deckA.eqLow, it, deckA.eqHigh) }, { onEqChange(DeckId.A, deckA.eqLow, 0.5f, deckA.eqHigh) }, size = 24.dp, killed = deckA.eqMidKill)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RotaryKnob(deckA.eqLow, "LOW", MixDeckColors.DeckA, { onEqChange(DeckId.A, it, deckA.eqMid, deckA.eqHigh) }, { onEqChange(DeckId.A, 0.5f, deckA.eqMid, deckA.eqHigh) }, size = 24.dp, killed = deckA.eqLowKill)
+                    RotaryKnob(deckA.filterValue, "FLT", MixDeckColors.DeckA, { onFilterChange(DeckId.A, it) }, { onFilterChange(DeckId.A, 0.5f) }, size = 24.dp)
+                }
                 KillPill(deckA.eqLowKill) { onToggleKill(DeckId.A, 0) }
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                RotaryKnob(deckB.eqLow, "LOW", MixDeckColors.DeckB, { onEqChange(DeckId.B, it, deckB.eqMid, deckB.eqHigh) }, { onEqChange(DeckId.B, 0.5f, deckB.eqMid, deckB.eqHigh) }, size = 26.dp, killed = deckB.eqLowKill)
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxHeight(0.85f),
+            ) {
+                VerticalLedVuMeter(deckA.vuLeft, Modifier.fillMaxHeight())
+                VerticalLedVuMeter(deckB.vuLeft, Modifier.fillMaxHeight())
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RotaryKnob(deckB.eqHigh, "HI", MixDeckColors.DeckB, { onEqChange(DeckId.B, deckB.eqLow, deckB.eqMid, it) }, { onEqChange(DeckId.B, deckB.eqLow, deckB.eqMid, 0.5f) }, size = 24.dp, killed = deckB.eqHighKill)
+                    RotaryKnob(deckB.eqMid, "MID", MixDeckColors.DeckB, { onEqChange(DeckId.B, deckB.eqLow, it, deckB.eqHigh) }, { onEqChange(DeckId.B, deckB.eqLow, 0.5f, deckB.eqHigh) }, size = 24.dp, killed = deckB.eqMidKill)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RotaryKnob(deckB.eqLow, "LOW", MixDeckColors.DeckB, { onEqChange(DeckId.B, it, deckB.eqMid, deckB.eqHigh) }, { onEqChange(DeckId.B, 0.5f, deckB.eqMid, deckB.eqHigh) }, size = 24.dp, killed = deckB.eqLowKill)
+                    RotaryKnob(deckB.filterValue, "FLT", MixDeckColors.DeckB, { onFilterChange(DeckId.B, it) }, { onFilterChange(DeckId.B, 0.5f) }, size = 24.dp)
+                }
                 KillPill(deckB.eqLowKill) { onToggleKill(DeckId.B, 0) }
             }
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            RotaryKnob(deckA.filterValue, "FLT", MixDeckColors.DeckA, { onFilterChange(DeckId.A, it) }, { onFilterChange(DeckId.A, 0.5f) }, size = 24.dp)
-            VerticalLedVuMeter(deckA.vuLeft, Modifier.height(26.dp))
-            VerticalLedVuMeter(deckB.vuLeft, Modifier.height(26.dp))
-            RotaryKnob(deckB.filterValue, "FLT", MixDeckColors.DeckB, { onFilterChange(DeckId.B, it) }, { onFilterChange(DeckId.B, 0.5f) }, size = 24.dp)
         }
         crossfaderSlot()
     }

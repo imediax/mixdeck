@@ -16,9 +16,13 @@ import com.mixdeck.dj.model.FolderRoot
 import com.mixdeck.dj.model.FxSlotState
 import com.mixdeck.dj.model.PitchRange
 import com.mixdeck.dj.model.RecordingFormat
+import com.mixdeck.dj.model.StemId
+import com.mixdeck.dj.model.StemModelState
 import com.mixdeck.dj.model.SyncMode
 import com.mixdeck.dj.model.TrackMetadata
 import com.mixdeck.dj.model.TrackSortOrder
+import com.mixdeck.dj.stems.OnnxStemSeparator
+import com.mixdeck.dj.stems.StemModelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,6 +50,8 @@ class DjViewModel @Inject constructor(
     private val repository: TrackRepository,
     private val analysisCoordinator: TrackAnalysisCoordinator,
     private val recorder: MixRecorderController,
+    private val stemSeparator: OnnxStemSeparator,
+    private val stemModelManager: StemModelManager,
 ) : ViewModel() {
 
     val session: StateFlow<DjSessionState> = engine.session
@@ -54,6 +60,11 @@ class DjViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val folderAnalysisProgress: StateFlow<FolderAnalysisProgress> = analysisCoordinator.folderProgress
+
+    val stemModelState: StateFlow<StemModelState> = stemModelManager.modelState
+
+    private val _showStemModelSheet = MutableStateFlow(false)
+    val showStemModelSheet: StateFlow<Boolean> = _showStemModelSheet.asStateFlow()
 
     private val _browser = MutableStateFlow(FolderBrowserUiState())
     val browser: StateFlow<FolderBrowserUiState> = _browser.asStateFlow()
@@ -137,8 +148,11 @@ class DjViewModel @Inject constructor(
     }
 
     fun loadTrackToDeck(deckId: DeckId, track: TrackMetadata) {
-        engine.loadTrack(deckId, track) { enrichedTrack, pcmFile, _ ->
+        engine.loadTrack(deckId, track) { enrichedTrack, pcmFile, totalFrames ->
             analysisCoordinator.analyzeDeckTrackAsync(deckId, enrichedTrack, pcmFile)
+            viewModelScope.launch {
+                stemSeparator.tryLoadCachedStemsForDeck(deckId, enrichedTrack.trackHash, totalFrames)
+            }
         }
         closeBrowser()
     }
@@ -184,6 +198,28 @@ class DjViewModel @Inject constructor(
     fun toggleRecordingFormat() {
         val cur = session.value.recording.format
         recorder.setFormat(if (cur == RecordingFormat.WAV) RecordingFormat.AAC else RecordingFormat.WAV)
+    }
+
+    fun onSplitStemsClick(deckId: DeckId) {
+        val started = stemSeparator.startSeparation(deckId)
+        if (!started) {
+            _showStemModelSheet.value = true
+        }
+    }
+    fun cancelStemSeparation(deckId: DeckId) = stemSeparator.cancelSeparation(deckId)
+    fun setStemGain(deckId: DeckId, stemId: StemId, gain: Float) = engine.setStemGain(deckId, stemId, gain)
+    fun toggleStemMute(deckId: DeckId, stemId: StemId) = engine.toggleStemMute(deckId, stemId)
+    fun toggleStemSolo(deckId: DeckId, stemId: StemId) = engine.toggleStemSolo(deckId, stemId)
+    fun presetAcapella(deckId: DeckId) = engine.setDeckStemPresetAcapella(deckId)
+    fun presetInstrumental(deckId: DeckId) = engine.setDeckStemPresetInstrumental(deckId)
+
+    fun openStemModelSheet() { _showStemModelSheet.value = true }
+    fun closeStemModelSheet() { _showStemModelSheet.value = false }
+    fun downloadStemModel() = stemModelManager.downloadModel()
+    fun cancelStemDownload() = stemModelManager.cancelDownload()
+    fun importStemModel(uri: Uri) = stemModelManager.importLocalModel(uri)
+    fun removeStemModel() {
+        viewModelScope.launch { stemModelManager.removeModels() }
     }
 
     fun clearStatusMessage() = engine.postStatus(null)

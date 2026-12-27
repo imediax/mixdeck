@@ -318,9 +318,9 @@ class DjEngineController @Inject constructor(
             )
         }
         if (saveToDb) {
-            val hash = deck.track?.trackHash ?: return
+            val track = deck.track ?: return
             appScope.launch {
-                repository.updateBeatGrid(hash, clampedBpm, clampedDownbeat, isUserEdited = true)
+                repository.updateBeatGrid(track.trackHash, clampedBpm, clampedDownbeat, isUserEdited = true, fallbackTrack = track)
                 postStatus("Deck ${deckId.name} grid saved (${"%.2f".format(clampedBpm)} BPM)")
             }
         }
