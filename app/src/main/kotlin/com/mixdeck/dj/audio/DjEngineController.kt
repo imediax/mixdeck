@@ -14,6 +14,7 @@ import com.mixdeck.dj.model.CrossfaderCurve
 import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DeckState
 import com.mixdeck.dj.model.DjSessionState
+import com.mixdeck.dj.model.FxSlotState
 import com.mixdeck.dj.model.FxType
 import com.mixdeck.dj.model.PitchRange
 import com.mixdeck.dj.model.StemId
@@ -131,14 +132,14 @@ class DjEngineController @Inject constructor(
                             nextA = nextA.copy(
                                 eqLow = amOutEqLow,
                                 filterValue = amOutFilter,
-                                fx = if (echoOn) nextA.fx.copy(type = FxType.ECHO, enabled = true, yWetDry = amOutEchoWet) else nextA.fx,
+                                fx = applyAutoMixEchoTelemetry(nextA.fx, amOutEchoWet),
                             )
                             nextB = nextB.copy(eqLow = amInEqLow, filterValue = amInFilter)
                         } else {
                             nextB = nextB.copy(
                                 eqLow = amOutEqLow,
                                 filterValue = amOutFilter,
-                                fx = if (echoOn) nextB.fx.copy(type = FxType.ECHO, enabled = true, yWetDry = amOutEchoWet) else nextB.fx,
+                                fx = applyAutoMixEchoTelemetry(nextB.fx, amOutEchoWet),
                             )
                             nextA = nextA.copy(eqLow = amInEqLow, filterValue = amInFilter)
                         }
@@ -303,6 +304,10 @@ class DjEngineController @Inject constructor(
         val bothPlaying = (!aLoaded || state.deckA.isPlaying) && (!bLoaded || state.deckB.isPlaying) &&
             (state.deckA.isPlaying || state.deckB.isPlaying)
         if (bothPlaying) {
+            val am = state.autoMix
+            if (am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) {
+                onAutoMixManualOverride?.invoke("Paused both decks")
+            }
             nativeEngine.pauseBoth()
             _session.update { s ->
                 s.copy(
@@ -388,7 +393,9 @@ class DjEngineController @Inject constructor(
         if (deck.track == null || deck.isLoading) return
         if (deck.isPlaying) {
             val am = _session.value.autoMix
-            if ((am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) && deckId == am.plan?.outDeckId) {
+            if ((am.phase == AutoMixPhase.ARMED && deckId == am.plan?.outDeckId) ||
+                (am.phase == AutoMixPhase.RUNNING && (deckId == am.plan?.outDeckId || deckId == am.plan?.inDeckId))
+            ) {
                 onAutoMixManualOverride?.invoke("CUE pressed on Deck ${deckId.name}")
             }
             // Standard DJ CUE: tap while playing returns to cue point and pauses
@@ -777,10 +784,10 @@ class DjEngineController @Inject constructor(
         updateDeck(deckId) { it.copy(stems = it.stems.copy(muted = nextMute, soloed = nextSolo)) }
     }
 
-    fun hotSwapDeckStems(deckId: DeckId, trackHash: String, wavPaths: List<String>) {
-        if (wavPaths.size != 4) return
+    fun hotSwapDeckStems(deckId: DeckId, trackHash: String, wavPaths: List<String>): Boolean {
+        if (wavPaths.size != 4) return false
         val deck = _session.value.deck(deckId)
-        if (deck.track?.trackHash != trackHash) return
+        if (deck.track?.trackHash != trackHash) return false
         val ok = nativeEngine.hotSwapStems(deckId.index, wavPaths[0], wavPaths[1], wavPaths[2], wavPaths[3])
         if (ok) {
             updateDeck(deckId) {
@@ -795,6 +802,7 @@ class DjEngineController @Inject constructor(
             }
             postStatus("Deck ${deckId.name}: 4 stems active (in phase)")
         }
+        return ok
     }
 
     fun updateStemSeparationState(deckId: DeckId, trackHash: String, state: StemSeparationState) {
@@ -847,5 +855,13 @@ class DjEngineController @Inject constructor(
             cur = cur.cause
         }
         return false
+    }
+
+    companion object {
+        fun applyAutoMixEchoTelemetry(prev: FxSlotState, echoWet: Float): FxSlotState = when {
+            echoWet > 0.005f -> prev.copy(type = FxType.ECHO, enabled = true, yWetDry = echoWet)
+            prev.type == FxType.ECHO -> prev.copy(enabled = false, yWetDry = 0f)
+            else -> prev
+        }
     }
 }

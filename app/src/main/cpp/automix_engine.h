@@ -77,29 +77,43 @@ struct AutoMixStepResult {
 
 /**
  * Strictly zero-alloc, zero-lock, double-buffered real-time AutoMix transition engine.
- * Writes happen only on JNI control threads; reads/stepping happen strictly inside onAudioReady.
+ * JNI threads only publish into the inactive slot + increment armSeq_; the audio thread
+ * copies the published slot into audio-thread-owned activeSpec_ and never mutates slots_.
  */
 class AutoMixEngine {
 public:
     AutoMixEngine() = default;
 
     void arm(const AutoMixSpec& spec) noexcept {
-        const int writeIdx = 1 - activeSlot_.load(std::memory_order_acquire);
+        // Move to IDLE first so an in-flight audio callback stops stepping the old spec cleanly
+        state_.store(static_cast<int32_t>(AutoMixEngineState::IDLE), std::memory_order_release);
+        const int writeIdx = 1 - publishedSlot_.load(std::memory_order_acquire);
         slots_[writeIdx] = spec;
         pendingUpgrade_.store(false, std::memory_order_release);
-        activeSlot_.store(writeIdx, std::memory_order_release);
+        publishedSlot_.store(writeIdx, std::memory_order_release);
+        armSeq_.fetch_add(1u, std::memory_order_release);
+        activeOutDeck_.store(spec.outDeck == 1 ? 1 : 0, std::memory_order_relaxed);
+        activeRecipe_.store(spec.recipe, std::memory_order_relaxed);
+        activeLoopRescue_.store(spec.useOutLoopRescue, std::memory_order_relaxed);
         progress_.store(0.0f, std::memory_order_release);
         state_.store(static_cast<int32_t>(AutoMixEngineState::ARMED), std::memory_order_release);
     }
 
-    void upgradeStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept {
+    bool upgradeStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept {
         if (state_.load(std::memory_order_acquire) != static_cast<int32_t>(AutoMixEngineState::ARMED)) {
-            return;
+            return false;
         }
         upgradeRecipe_.store(recipe, std::memory_order_relaxed);
         upgradeUseOut_.store(useStemsOut, std::memory_order_relaxed);
         upgradeUseIn_.store(useStemsIn, std::memory_order_relaxed);
         pendingUpgrade_.store(true, std::memory_order_release);
+        // Re-check after publishing so we report false if RUNNING started concurrently
+        if (state_.load(std::memory_order_acquire) != static_cast<int32_t>(AutoMixEngineState::ARMED)) {
+            pendingUpgrade_.store(false, std::memory_order_release);
+            return false;
+        }
+        activeRecipe_.store(recipe, std::memory_order_relaxed);
+        return true;
     }
 
     void cancel() noexcept {
@@ -108,24 +122,21 @@ public:
         progress_.store(0.0f, std::memory_order_release);
     }
 
-    int32_t state() const noexcept {
-        return state_.load(std::memory_order_acquire);
-    }
-
-    float progress() const noexcept {
-        return progress_.load(std::memory_order_relaxed);
-    }
-
-    AutoMixSpec currentSpecSnapshot() const noexcept {
-        return slots_[activeSlot_.load(std::memory_order_acquire)];
-    }
+    int32_t state() const noexcept { return state_.load(std::memory_order_acquire); }
+    float progress() const noexcept { return progress_.load(std::memory_order_relaxed); }
+    int32_t activeOutDeck() const noexcept { return activeOutDeck_.load(std::memory_order_relaxed); }
+    int32_t activeRecipe() const noexcept { return activeRecipe_.load(std::memory_order_relaxed); }
+    bool activeUseOutLoopRescue() const noexcept { return activeLoopRescue_.load(std::memory_order_relaxed); }
 
     AutoMixStepResult step(
         int32_t numFrames,
         double sampleRate,
-        bool outPlaying,
-        int64_t outPlayheadFrame,
-        double outEffBpm) noexcept {
+        bool aPlaying,
+        int64_t aPlayheadFrame,
+        double aEffBpm,
+        bool bPlaying,
+        int64_t bPlayheadFrame,
+        double bEffBpm) noexcept {
         AutoMixStepResult res;
         const int32_t st = state_.load(std::memory_order_acquire);
         if (st == static_cast<int32_t>(AutoMixEngineState::IDLE) ||
@@ -133,25 +144,37 @@ public:
             return res;
         }
 
-        const int slot = activeSlot_.load(std::memory_order_acquire);
-        AutoMixSpec& spec = slots_[slot];
+        // Pull newly published arm spec once on the audio thread
+        const uint64_t seq = armSeq_.load(std::memory_order_acquire);
+        if (seq != seenArmSeq_) {
+            const int slot = publishedSlot_.load(std::memory_order_acquire);
+            activeSpec_ = slots_[slot];
+            seenArmSeq_ = seq;
+            elapsedBeats_ = 0.0;
+            echoInStarted_ = false;
+        }
+
+        const bool outPlaying = (activeSpec_.outDeck == 0) ? aPlaying : bPlaying;
+        const int64_t outPlayheadFrame = (activeSpec_.outDeck == 0) ? aPlayheadFrame : bPlayheadFrame;
+        const double outEffBpm = (activeSpec_.outDeck == 0) ? aEffBpm : bEffBpm;
 
         if (st == static_cast<int32_t>(AutoMixEngineState::ARMED)) {
             if (pendingUpgrade_.exchange(false, std::memory_order_acq_rel)) {
-                spec.recipe = upgradeRecipe_.load(std::memory_order_relaxed);
-                spec.useStemsOut = upgradeUseOut_.load(std::memory_order_relaxed);
-                spec.useStemsIn = upgradeUseIn_.load(std::memory_order_relaxed);
+                activeSpec_.recipe = upgradeRecipe_.load(std::memory_order_relaxed);
+                activeSpec_.useStemsOut = upgradeUseOut_.load(std::memory_order_relaxed);
+                activeSpec_.useStemsIn = upgradeUseIn_.load(std::memory_order_relaxed);
+                activeRecipe_.store(activeSpec_.recipe, std::memory_order_relaxed);
             }
-            if (outPlaying && outPlayheadFrame >= spec.outStartFrame) {
+            if (outPlaying && outPlayheadFrame >= activeSpec_.outStartFrame) {
                 elapsedBeats_ = 0.0;
                 echoInStarted_ = false;
                 state_.store(static_cast<int32_t>(AutoMixEngineState::RUNNING), std::memory_order_release);
                 res.justStarted = true;
                 res.isRunning = true;
-                res.activeSpec = spec;
+                res.activeSpec = activeSpec_;
                 res.progress = 0.0f;
                 bool triggerIn = false;
-                res.targets = evaluate(spec, 0.0f, triggerIn);
+                res.targets = evaluate(activeSpec_, 0.0f, triggerIn);
                 res.targets.triggerEchoInDeck = triggerIn;
                 progress_.store(0.0f, std::memory_order_release);
                 return res;
@@ -163,15 +186,15 @@ public:
         const double clampedBpm = std::clamp(outEffBpm > 10.0 ? outEffBpm : 120.0, 40.0, 260.0);
         const double safeSr = sampleRate > 1000.0 ? sampleRate : 44100.0;
         elapsedBeats_ += (static_cast<double>(numFrames) / safeSr) * (clampedBpm / 60.0);
-        const double totalBeats = std::max(4.0, static_cast<double>(spec.transitionBeats));
+        const double totalBeats = std::max(4.0, static_cast<double>(activeSpec_.transitionBeats));
         const float p = static_cast<float>(std::clamp(elapsedBeats_ / totalBeats, 0.0, 1.0));
         progress_.store(p, std::memory_order_release);
 
-        res.activeSpec = spec;
+        res.activeSpec = activeSpec_;
         res.progress = p;
         res.isRunning = true;
         bool triggerIn = false;
-        res.targets = evaluate(spec, p, triggerIn);
+        res.targets = evaluate(activeSpec_, p, triggerIn);
         res.targets.triggerEchoInDeck = triggerIn;
 
         if (p >= 1.0f) {
@@ -214,11 +237,6 @@ private:
 
         switch (static_cast<AutoMixRecipeId>(spec.recipe)) {
             case AutoMixRecipeId::STEM_BLEND: {
-                // Bars 1-4: XF to center, incoming Drums in
-                // Bars 5-8: out Vocals out, out Drums duck, in Other in
-                // Bar 9 (0.48..0.52): crisp Bass Swap
-                // Bars 9-14: in Vocals & Other full, out Drums/Other out + gentle HPF
-                // Bars 15-16: finish XF to inDeck
                 if (p < 0.25f) {
                     t.crossfader = lerp(outXf, 0.5f, smoothstep(0.0f, 0.25f, p));
                 } else if (p > 0.85f) {
@@ -231,13 +249,11 @@ private:
                 t.updateInStems = spec.useStemsIn;
 
                 const float bassSwap = smoothstep(0.48f, 0.52f, p);
-                // out [drums, bass, other, vocals]
                 t.outStemGains[0] = (p < 0.25f) ? 1.0f : (p < 0.50f ? lerp(1.0f, 0.35f, smoothstep(0.25f, 0.50f, p)) : lerp(0.35f, 0.0f, smoothstep(0.50f, 0.85f, p)));
                 t.outStemGains[1] = 1.0f - bassSwap;
                 t.outStemGains[2] = lerp(1.0f, 0.0f, smoothstep(0.50f, 0.85f, p));
                 t.outStemGains[3] = lerp(1.0f, 0.0f, smoothstep(0.25f, 0.50f, p));
 
-                // in [drums, bass, other, vocals]
                 t.inStemGains[0] = (p < 0.25f) ? lerp(0.0f, 0.85f, smoothstep(0.0f, 0.25f, p)) : lerp(0.85f, 1.0f, smoothstep(0.25f, 0.50f, p));
                 t.inStemGains[1] = bassSwap;
                 t.inStemGains[2] = (p < 0.25f) ? 0.0f : (p < 0.50f ? lerp(0.0f, 0.65f, smoothstep(0.25f, 0.50f, p)) : lerp(0.65f, 1.0f, smoothstep(0.50f, 0.85f, p)));
@@ -293,7 +309,6 @@ private:
                         echoInStarted_ = true;
                         triggerEchoIn = true;
                     }
-                    // Cut dry outgoing cleanly into incoming while post-fader Echo tail rings out
                     t.crossfader = lerp(outXf, inXf, smoothstep(0.75f, 0.80f, p));
                     t.outEchoEnabled = true;
                     t.outEchoWet = lerp(0.65f, 0.0f, smoothstep(0.75f, 1.0f, p));
@@ -325,16 +340,22 @@ private:
     }
 
     AutoMixSpec slots_[2]{};
-    std::atomic<int> activeSlot_{0};
+    std::atomic<int> publishedSlot_{0};
+    std::atomic<uint64_t> armSeq_{0};
     std::atomic<int32_t> state_{0};
     std::atomic<float> progress_{0.0f};
+    std::atomic<int32_t> activeOutDeck_{0};
+    std::atomic<int32_t> activeRecipe_{0};
+    std::atomic<bool> activeLoopRescue_{false};
 
     std::atomic<bool> pendingUpgrade_{false};
     std::atomic<int32_t> upgradeRecipe_{0};
     std::atomic<bool> upgradeUseOut_{false};
     std::atomic<bool> upgradeUseIn_{false};
 
-    // Audio thread only
+    // Audio thread ONLY
+    AutoMixSpec activeSpec_{};
+    uint64_t seenArmSeq_ = 0;
     double elapsedBeats_ = 0.0;
     bool echoInStarted_ = false;
 };

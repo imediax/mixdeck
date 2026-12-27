@@ -153,7 +153,7 @@ void DeckEngine::clearWindowedStemsIfInternal() {
     reclaimRetiredSources();
     if (!hasInternalWindowStems_.load(std::memory_order_acquire)) return;
     hasInternalWindowStems_.store(false, std::memory_order_release);
-    internalWindowStemsActive_.store(false, std::memory_order_release);
+    // Keep internalWindowStemsActive_ true until feeder finishes 64-frame clickless fade-out
     commandQueue_.push(DeckCommand{DeckCommandType::CLEAR_INTERNAL_STEMS, 0, 0, 0, 0.0f});
 }
 
@@ -184,7 +184,7 @@ void DeckEngine::rtClearLoop() noexcept {
 void DeckEngine::rtClearWindowedStemsIfInternal() noexcept {
     if (!hasInternalWindowStems_.load(std::memory_order_acquire)) return;
     hasInternalWindowStems_.store(false, std::memory_order_release);
-    internalWindowStemsActive_.store(false, std::memory_order_release);
+    // Keep internalWindowStemsActive_ true until feeder finishes 64-frame clickless fade-out
     rtCommandQueue_.push(DeckCommand{DeckCommandType::CLEAR_INTERNAL_STEMS});
 }
 
@@ -363,7 +363,8 @@ void DeckEngine::applySoundTouchParams(float ratio, bool keyLock, float pitchSem
 }
 
 void DeckEngine::readSourceStereoFrame(int64_t frameIdx, float& outL, float& outR, bool useStems) noexcept {
-    if (useStems && activeStems_ != nullptr) {
+    if (useStems && activeStems_ != nullptr &&
+        (!activeStems_->isWindowed || activeStems_->containsFrame(frameIdx))) {
         float gains[4];
         for (int i = 0; i < 4; ++i) gains[i] = stemGains_[i].load(std::memory_order_relaxed);
         activeStems_->readMixedFrame(
@@ -468,6 +469,7 @@ void DeckEngine::handleCommand(const DeckCommand& cmd) {
                         StemMmapSet* old = activeStems_;
                         activeStems_ = nullptr;
                         delete retiredStems_.exchange(old, std::memory_order_acq_rel);
+                        internalWindowStemsActive_.store(false, std::memory_order_release);
                         clearingInternalStems_ = false;
                         internalFadeRemaining_ = 0;
                     } else {
@@ -716,6 +718,7 @@ void DeckEngine::produceChunk(bool wasPlaying) {
         if (old != nullptr) {
             delete retiredStems_.exchange(old, std::memory_order_acq_rel);
         }
+        internalWindowStemsActive_.store(false, std::memory_order_release);
         clearingInternalStems_ = false;
         internalFadeRemaining_ = 0;
     }

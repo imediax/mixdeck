@@ -60,7 +60,7 @@ public:
     void setDeckPitchSemiTones(int deckIndex, float semiTones) noexcept;
     void setDeckAutoGainTrim(int deckIndex, float trimLinear) noexcept;
     void armAutoMix(const AutoMixSpec& spec) noexcept;
-    void upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept;
+    bool upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept;
     void cancelAutoMix() noexcept;
 
     // Master lock-free recording

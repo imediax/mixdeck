@@ -102,9 +102,11 @@ object AutoMixPlanner {
         if (needLoopRescue) {
             val desiredStartBar = (outBars.size - loopBars).coerceIn(outStartBar, outBars.lastIndex)
             val loopStartBar = if (outBars.size >= loopBars) desiredStartBar else outStartBar
-            outLoopStartFrame = outBars[loopStartBar].startFrame.coerceIn(outStartFrame, max(outStartFrame, outTotalFrames - 4096L))
-            outLoopEndFrame = (outLoopStartFrame + (loopBars * outFramesPerBar).roundToLong())
-                .coerceIn(outLoopStartFrame + 1024L, outTotalFrames)
+            val maxLoopStart = max(0L, outTotalFrames - 1024L)
+            outLoopStartFrame = outBars[loopStartBar].startFrame.coerceIn(0L, maxLoopStart)
+            val desiredLoopEnd = outLoopStartFrame + (loopBars * outFramesPerBar).roundToLong()
+            val minLoopEnd = min(outTotalFrames, outLoopStartFrame + 1024L)
+            outLoopEndFrame = desiredLoopEnd.coerceIn(minLoopEnd, outTotalFrames)
         } else {
             outLoopStartFrame = 0L
             outLoopEndFrame = 0L
@@ -171,6 +173,22 @@ object AutoMixPlanner {
         AutoMixRecipe.STEM_BLEND -> AutoMixRecipe.EQ_BASS_SWAP
         AutoMixRecipe.STEM_DRUM_BRIDGE -> AutoMixRecipe.ECHO_OUT
         AutoMixRecipe.EQ_BASS_SWAP, AutoMixRecipe.ECHO_OUT -> plan.recipe
+    }
+
+    /**
+     * Computes octave-folded target tempo ratio for the outgoing master deck so
+     * half/double-time pairs (e.g., 70 -> 140 BPM) stay near 1.0x instead of clamping to 1.50x.
+     */
+    fun computeTargetOutRatio(
+        outBaseBpm: Double,
+        inBaseBpm: Double,
+        outStartRatio: Float,
+        recipe: AutoMixRecipe,
+    ): Float {
+        if (recipe == AutoMixRecipe.ECHO_OUT || outBaseBpm <= 20.0 || inBaseBpm <= 20.0) {
+            return outStartRatio
+        }
+        return TempoSyncMath.computeSyncRatio(inBaseBpm, outBaseBpm)?.toFloat() ?: outStartRatio
     }
 
     private fun selectRecipe(

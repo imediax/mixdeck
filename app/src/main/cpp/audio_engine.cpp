@@ -189,30 +189,35 @@ void AudioEngine::armAutoMix(const AutoMixSpec& spec) noexcept {
     autoMix_.arm(spec);
 }
 
-void AudioEngine::upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept {
-    autoMix_.upgradeStems(recipe, useStemsOut, useStemsIn);
+bool AudioEngine::upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept {
+    return autoMix_.upgradeStems(recipe, useStemsOut, useStemsIn);
 }
 
 void AudioEngine::cancelAutoMix() noexcept {
     const int32_t prevState = autoMix_.state();
-    const AutoMixSpec spec = autoMix_.currentSpecSnapshot();
+    const int outIdx = autoMix_.activeOutDeck();
+    const int inIdx = 1 - outIdx;
+    const int32_t recipe = autoMix_.activeRecipe();
+    const bool hadLoopRescue = autoMix_.activeUseOutLoopRescue();
     autoMix_.cancel();
     deckA_.setAutoTempoOverride(false, 1.0f);
     deckB_.setAutoTempoOverride(false, 1.0f);
+    setDeckSyncEnabled(0, false);
+    setDeckSyncEnabled(1, false);
     if (prevState == static_cast<int32_t>(AutoMixEngineState::ARMED) ||
         prevState == static_cast<int32_t>(AutoMixEngineState::RUNNING)) {
-        if (spec.useOutLoopRescue) {
-            deck(spec.outDeck).clearLoop();
+        if (hadLoopRescue) {
+            deck(outIdx).clearLoop();
         }
-        deck(spec.outDeck).clearWindowedStemsIfInternal();
-        deck(spec.inDeck).clearWindowedStemsIfInternal();
-        if (spec.recipe == static_cast<int32_t>(AutoMixRecipeId::ECHO_OUT) ||
-            spec.recipe == static_cast<int32_t>(AutoMixRecipeId::STEM_DRUM_BRIDGE)) {
-            fxEnabled_[spec.outDeck].store(false, std::memory_order_relaxed);
-            fxY_[spec.outDeck].store(0.0f, std::memory_order_relaxed);
+        deck(outIdx).clearWindowedStemsIfInternal();
+        deck(inIdx).clearWindowedStemsIfInternal();
+        if (recipe == static_cast<int32_t>(AutoMixRecipeId::ECHO_OUT) ||
+            recipe == static_cast<int32_t>(AutoMixRecipeId::STEM_DRUM_BRIDGE)) {
+            fxEnabled_[outIdx].store(false, std::memory_order_relaxed);
+            fxY_[outIdx].store(0.0f, std::memory_order_relaxed);
         }
         if (prevState == static_cast<int32_t>(AutoMixEngineState::ARMED)) {
-            deck(spec.inDeck).setPitchSemiTones(0.0f);
+            deck(inIdx).setPitchSemiTones(0.0f);
         }
     }
 }
@@ -301,15 +306,15 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     auto* out = static_cast<float*>(audioData);
 
     // Step real-time AutoMix automation state machine (zero-alloc, zero-lock)
-    const AutoMixSpec peekSpec = autoMix_.currentSpecSnapshot();
-    const int peekOutIdx = peekSpec.outDeck == 1 ? 1 : 0;
-    DeckEngine& peekOutDeck = deck(peekOutIdx);
     const AutoMixStepResult amStep = autoMix_.step(
         numFrames,
         static_cast<double>(kCanonicalSampleRate),
-        peekOutDeck.isPlaying(),
-        peekOutDeck.playheadFrame(),
-        static_cast<double>(peekOutDeck.effectiveBpm())
+        deckA_.isPlaying(),
+        deckA_.playheadFrame(),
+        static_cast<double>(deckA_.effectiveBpm()),
+        deckB_.isPlaying(),
+        deckB_.playheadFrame(),
+        static_cast<double>(deckB_.effectiveBpm())
     );
 
     if (amStep.justStarted) {
@@ -321,10 +326,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             inD.rtPlay();
             masterDeck_.store(s.outDeck, std::memory_order_relaxed);
             syncMode_.store(1, std::memory_order_relaxed);
-            deckSynced_[s.outDeck].store(false, std::memory_order_relaxed);
-            deckSynced_[s.inDeck].store(true, std::memory_order_relaxed);
+            setDeckSyncEnabled(s.outDeck, false);
+            setDeckSyncEnabled(s.inDeck, true);
         } else {
-            deckSynced_[s.inDeck].store(false, std::memory_order_relaxed);
+            setDeckSyncEnabled(s.inDeck, false);
         }
         if (s.useOutLoopRescue && s.outLoopEndFrame > s.outLoopStartFrame) {
             outD.rtSetLoop(s.outLoopStartFrame, s.outLoopEndFrame);
@@ -350,7 +355,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (t.triggerEchoInDeck) {
             inD.rtSeekToFrame(s.inStartFrame);
             inD.rtPlay();
-            deckSynced_[s.inDeck].store(false, std::memory_order_relaxed);
+            setDeckSyncEnabled(s.inDeck, false);
         }
 
         crossfader_.store(t.crossfader, std::memory_order_relaxed);
@@ -420,8 +425,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         inD.setTempoSlider(0.0f);
 
         masterDeck_.store(s.inDeck, std::memory_order_relaxed);
-        deckSynced_[s.inDeck].store(false, std::memory_order_relaxed);
-        deckSynced_[s.outDeck].store(false, std::memory_order_relaxed);
+        setDeckSyncEnabled(s.inDeck, false);
+        setDeckSyncEnabled(s.outDeck, false);
         crossfader_.store(s.inDeck == 0 ? 0.0f : 1.0f, std::memory_order_relaxed);
         // Retain autoGainTrim_[s.inDeck] and inD's pitchSemiTones until next track load
     }
@@ -592,8 +597,7 @@ void AudioEngine::fillTelemetry(double* outArray, int length) const noexcept {
     outArray[27] = static_cast<double>(b.vuLeft);
     outArray[28] = static_cast<double>(recordingFrames_.load(std::memory_order_relaxed));
 
-    const AutoMixSpec spec = autoMix_.currentSpecSnapshot();
-    const int outIdx = spec.outDeck == 1 ? 1 : 0;
+    const int outIdx = autoMix_.activeOutDeck();
     const int inIdx = 1 - outIdx;
     outArray[29] = static_cast<double>(autoMix_.state());
     outArray[30] = static_cast<double>(autoMix_.progress());

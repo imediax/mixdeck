@@ -280,7 +280,6 @@ class AutoMixController @Inject constructor(
                     val native = engine.getNativeEngine()
                     val outOk = if (outWin.isFullTrack) {
                         engine.hotSwapDeckStems(plan.outDeckId, outDeck.track.trackHash, outWin.wavPaths)
-                        true
                     } else {
                         native.hotSwapWindowedStems(
                             plan.outDeckId.index,
@@ -290,7 +289,6 @@ class AutoMixController @Inject constructor(
                     }
                     val inOk = if (inWin.isFullTrack) {
                         engine.hotSwapDeckStems(plan.inDeckId, inDeck.track.trackHash, inWin.wavPaths)
-                        true
                     } else {
                         native.hotSwapWindowedStems(
                             plan.inDeckId.index,
@@ -303,6 +301,8 @@ class AutoMixController @Inject constructor(
                         useStemsOut = true
                         useStemsIn = true
                     } else {
+                        native.clearWindowedStemsIfInternal(plan.outDeckId.index)
+                        native.clearWindowedStemsIfInternal(plan.inDeckId.index)
                         effectiveRecipe = AutoMixPlanner.resolveFallbackRecipe(plan)
                         engine.postStatus("Stem window swap failed — using ${effectiveRecipe.label}")
                     }
@@ -396,7 +396,7 @@ class AutoMixController @Inject constructor(
         updateUi {
             it.copy(
                 phase = AutoMixPhase.ARMED,
-                plan = plan,
+                plan = plan.copy(recipe = fallbackRecipe),
                 prepProgress = 0f,
                 prepStatus = if (wantsStems) "Armed (DSP ready) · prepping stems…" else "",
                 mixProgress = 0f,
@@ -438,9 +438,9 @@ class AutoMixController @Inject constructor(
                     if (engine.session.value.autoMix.phase != AutoMixPhase.ARMED) return@launch
 
                     val native = engine.getNativeEngine()
+                    if (engine.session.value.autoMix.phase != AutoMixPhase.ARMED) return@launch
                     val outOk = if (outWin.isFullTrack) {
                         engine.hotSwapDeckStems(plannedTarget.outDeckId, outDeck.track.trackHash, outWin.wavPaths)
-                        true
                     } else {
                         native.hotSwapWindowedStems(
                             plannedTarget.outDeckId.index,
@@ -450,7 +450,6 @@ class AutoMixController @Inject constructor(
                     }
                     val inOk = if (inWin.isFullTrack) {
                         engine.hotSwapDeckStems(plannedTarget.inDeckId, inDeck.track.trackHash, inWin.wavPaths)
-                        true
                     } else {
                         native.hotSwapWindowedStems(
                             plannedTarget.inDeckId.index,
@@ -458,10 +457,12 @@ class AutoMixController @Inject constructor(
                             inWin.windowStartFrame,
                         )
                     }
-                    if (outOk && inOk && engine.session.value.autoMix.phase == AutoMixPhase.ARMED) {
-                        native.upgradeAutoMixStems(plannedTarget.recipe.id, true, true)
+                    if (outOk && inOk && native.upgradeAutoMixStems(plannedTarget.recipe.id, true, true)) {
                         lastActivePlan = plannedTarget
                         updateUi { it.copy(plan = plannedTarget, prepProgress = 1f, prepStatus = "Stems armed ✓") }
+                    } else {
+                        native.clearWindowedStemsIfInternal(plannedTarget.outDeckId.index)
+                        native.clearWindowedStemsIfInternal(plannedTarget.inDeckId.index)
                     }
                 } catch (_: CancellationException) {
                     // Clean cancellation when mix started early
@@ -493,6 +494,14 @@ class AutoMixController @Inject constructor(
                     prepJob?.cancel()
                     prepJob = null
                     engine.postStatus("Mix started before stems finished — running DSP fallback")
+                }
+                if (plan != null) {
+                    engine.updateDeck(plan.inDeckId) {
+                        it.copy(
+                            pitchSemiTones = effectiveInPitchSemiTones(plan),
+                            autoGainTrim = plan.inGainTrimLinear,
+                        )
+                    }
                 }
                 updateUi { it.copy(phase = AutoMixPhase.RUNNING, mixProgress = progress, prepStatus = "") }
             }
@@ -532,6 +541,11 @@ class AutoMixController @Inject constructor(
         if (plan != null && (prevPhase == AutoMixPhase.ARMED || prevPhase == AutoMixPhase.RUNNING)) {
             if (plan.outLoopRescue) {
                 engine.updateDeck(plan.outDeckId) { it.copy(loop = LoopState()) }
+            }
+            if (plan.recipe == AutoMixRecipe.ECHO_OUT || plan.recipe == AutoMixRecipe.STEM_DRUM_BRIDGE) {
+                engine.updateDeck(plan.outDeckId) {
+                    it.copy(fx = DjEngineController.applyAutoMixEchoTelemetry(it.fx, 0f))
+                }
             }
             if (prevPhase == AutoMixPhase.ARMED) {
                 engine.updateDeck(plan.inDeckId) { it.copy(pitchSemiTones = 0f) }
@@ -577,9 +591,12 @@ class AutoMixController @Inject constructor(
         val outStartRatio = outDeck.effectiveRatio.takeIf { it in 0.5f..1.5f } ?: 1.0f
         val inBaseBpm = engine.session.value.deck(plan.inDeckId).beatGrid?.bpm ?: plan.targetEndBpm
         val outBaseBpm = outDeck.beatGrid?.bpm ?: plan.outStartBpm
-        val targetOutRatio = if (outBaseBpm > 20.0 && inBaseBpm > 20.0 && recipe != AutoMixRecipe.ECHO_OUT) {
-            (inBaseBpm / outBaseBpm).toFloat().coerceIn(0.50f, 1.50f)
-        } else outStartRatio
+        val targetOutRatio = AutoMixPlanner.computeTargetOutRatio(
+            outBaseBpm = outBaseBpm,
+            inBaseBpm = inBaseBpm,
+            outStartRatio = outStartRatio,
+            recipe = recipe,
+        )
 
         engine.getNativeEngine().armAutoMix(
             outDeck = plan.outDeckId.index,
@@ -696,5 +713,8 @@ class AutoMixController @Inject constructor(
 
         fun selectOutgoingDeck(aPlaying: Boolean, bPlaying: Boolean): DeckId =
             if (bPlaying && !aPlaying) DeckId.B else DeckId.A
+
+        fun effectiveInPitchSemiTones(plan: AutoMixPlan): Float =
+            if (plan.recipe == AutoMixRecipe.ECHO_OUT) 0f else plan.inPitchSemiTones
     }
 }

@@ -51,7 +51,7 @@ class NativeAudioEngine @Inject constructor() {
         transitionBeats, outStartRatio, outEndRatio, inPitchSemiTones, inGainTrim,
         useStemsOut, useStemsIn, useOutLoopRescue, outLoopStartFrame, outLoopEndFrame,
     )
-    fun upgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean) =
+    fun upgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean): Boolean =
         nativeUpgradeAutoMixStems(recipe, useStemsOut, useStemsIn)
     fun cancelAutoMix() = nativeCancelAutoMix()
 
@@ -134,7 +134,7 @@ class NativeAudioEngine @Inject constructor() {
         outLoopStartFrame: Long,
         outLoopEndFrame: Long,
     )
-    private external fun nativeUpgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean)
+    private external fun nativeUpgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean): Boolean
     private external fun nativeCancelAutoMix()
     private external fun nativePlay(deckIndex: Int)
     private external fun nativePause(deckIndex: Int)

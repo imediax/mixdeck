@@ -128,10 +128,10 @@ Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeArmAutoMix(
     gEngine->armAutoMix(spec);
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeUpgradeAutoMixStems(
     JNIEnv*, jobject, jint recipe, jboolean useStemsOut, jboolean useStemsIn) {
-    if (gEngine) gEngine->upgradeAutoMixStems(recipe, useStemsOut == JNI_TRUE, useStemsIn == JNI_TRUE);
+    return (gEngine && gEngine->upgradeAutoMixStems(recipe, useStemsOut == JNI_TRUE, useStemsIn == JNI_TRUE)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

@@ -137,6 +137,43 @@ class AutoMixPlannerTest {
         assertEquals(0f, plan.inPitchSemiTones, 0.001f)
     }
 
+    @Test
+    fun computeTargetOutRatioUsesOctaveFoldingForHalfDoubleTime() {
+        val ratio = AutoMixPlanner.computeTargetOutRatio(
+            outBaseBpm = 70.0,
+            inBaseBpm = 140.0,
+            outStartRatio = 1.0f,
+            recipe = AutoMixRecipe.STEM_BLEND,
+        )
+        assertEquals(1.0f, ratio, 0.001f)
+
+        val echoRatio = AutoMixPlanner.computeTargetOutRatio(
+            outBaseBpm = 118.0,
+            inBaseBpm = 128.0,
+            outStartRatio = 1.02f,
+            recipe = AutoMixRecipe.ECHO_OUT,
+        )
+        assertEquals(1.02f, echoRatio, 0.001f)
+    }
+
+    @Test
+    fun lateArmInsideFinal1023FramesDoesNotThrow() {
+        val deck = fakeDeck(DeckId.A, 120.0, "8A", 16)
+        val struct = fakeStructure("a", 120.0, 16, -10f, mixOutBar = 8)
+        val veryLateFrame = deck.totalFrames - 100L // inside final 1023 frames
+        val plan = AutoMixPlanner.plan(
+            outDeck = deck,
+            inDeck = fakeDeck(DeckId.B, 120.0, "8A", 16),
+            outStructure = struct,
+            inStructure = fakeStructure("b", 120.0, 16, -10f, mixInBar = 0),
+            stemsEnabled = false,
+            forceStartFromFrame = veryLateFrame,
+        )
+        assertTrue(plan.outStartFrame in 0L until deck.totalFrames)
+        assertTrue(plan.outLoopEndFrame <= deck.totalFrames)
+        assertTrue(plan.outLoopEndFrame >= plan.outLoopStartFrame)
+    }
+
     companion object {
         fun fakeDeck(
             id: DeckId,
