@@ -112,4 +112,126 @@ class OverlapAddProcessorTest {
         assertEquals(totalFrames.toLong(), written)
         stemFiles.forEach { assertEquals(44L + totalFrames * 4L, it.length()) }
     }
+
+    @Test
+    fun windowedSliceAtNonZeroStartMatchesSourceExactly() {
+        val nSamples = 1000
+        val overlap = 250
+        val totalFrames = 5000
+        val startFrame = 1234L
+        val frameCount = 2100L
+
+        val pcm = tempFolder.newFile("window_src.pcm")
+        val origL = ShortArray(totalFrames)
+        val origR = ShortArray(totalFrames)
+        val buf = ByteBuffer.allocate(totalFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalFrames) {
+            val l = (0.65 * sin(2.0 * PI * 330.0 * i / 44100.0) * 32767.0).roundToInt().toShort()
+            val r = (0.55 * sin(2.0 * PI * 550.0 * i / 44100.0) * 32767.0).roundToInt().toShort()
+            origL[i] = l; origR[i] = r
+            buf.putShort(l); buf.putShort(r)
+        }
+        FileOutputStream(pcm).use { it.write(buf.array()) }
+
+        val stemFiles = listOf("wd.wav", "wb.wav", "wo.wav", "wv.wav").map { tempFolder.newFile(it) }
+        val scales = floatArrayOf(0.4f, 0.2f, 0.8f, 1.0f)
+
+        val written = OverlapAddProcessor.process(
+            pcmFile = pcm,
+            outputWavFiles = stemFiles,
+            nSamples = nSamples,
+            overlap = overlap,
+            startFrame = startFrame,
+            frameCount = frameCount,
+            inferChunk = { mixPlanar ->
+                val out = FloatArray(4 * 2 * nSamples)
+                for (s in 0 until 4) {
+                    val sc = scales[s]
+                    val base = s * 2 * nSamples
+                    for (i in 0 until nSamples) {
+                        out[base + i] = mixPlanar[i] * sc
+                        out[base + nSamples + i] = mixPlanar[nSamples + i] * sc
+                    }
+                }
+                out
+            },
+        )
+
+        assertEquals(frameCount, written)
+        for (s in 0 until 4) {
+            val f = stemFiles[s]
+            assertEquals(44L + frameCount * 4L, f.length())
+            RandomAccessFile(f, "r").use { raf ->
+                raf.seek(44L)
+                val raw = ByteArray(frameCount.toInt() * 4)
+                raf.readFully(raw)
+                val sb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                for (i in 0 until frameCount.toInt()) {
+                    val srcIdx = startFrame.toInt() + i
+                    val expL = (origL[srcIdx] / 32768f * scales[s] * 32767f).roundToInt()
+                    val expR = (origR[srcIdx] / 32768f * scales[s] * 32767f).roundToInt()
+                    assertTrue("Stem $s L mismatch at $i", abs(sb.get(i * 2).toInt() - expL) <= 2)
+                    assertTrue("Stem $s R mismatch at $i", abs(sb.get(i * 2 + 1).toInt() - expR) <= 2)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun windowedSliceShorterThanSingleChunkAndClampedToEnd() {
+        val nSamples = 1000
+        val overlap = 250
+        val totalFrames = 2000
+        val startFrame = 1500L
+        val requested = 800L // clamps to 500 frames remaining
+
+        val pcm = tempFolder.newFile("window_clamp.pcm")
+        val origL = ShortArray(totalFrames)
+        val buf = ByteBuffer.allocate(totalFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalFrames) {
+            val l = (0.5 * sin(2.0 * PI * 440.0 * i / 44100.0) * 32767.0).roundToInt().toShort()
+            origL[i] = l
+            buf.putShort(l); buf.putShort(l)
+        }
+        FileOutputStream(pcm).use { it.write(buf.array()) }
+
+        val stemFiles = listOf("cd.wav", "cb.wav", "co.wav", "cv.wav").map { tempFolder.newFile(it) }
+        var chunkCalls = 0
+        val written = OverlapAddProcessor.process(
+            pcmFile = pcm,
+            outputWavFiles = stemFiles,
+            nSamples = nSamples,
+            overlap = overlap,
+            startFrame = startFrame,
+            frameCount = requested,
+            inferChunk = { mixPlanar ->
+                chunkCalls++
+                val out = FloatArray(4 * 2 * nSamples)
+                for (s in 0 until 4) {
+                    val base = s * 2 * nSamples
+                    for (i in 0 until nSamples) {
+                        out[base + i] = mixPlanar[i]
+                        out[base + nSamples + i] = mixPlanar[nSamples + i]
+                    }
+                }
+                out
+            },
+        )
+
+        assertEquals(1, chunkCalls)
+        assertEquals(500L, written)
+        stemFiles.forEach { f ->
+            assertEquals(44L + 500L * 4L, f.length())
+            RandomAccessFile(f, "r").use { raf ->
+                raf.seek(44L)
+                val raw = ByteArray(500 * 4)
+                raf.readFully(raw)
+                val sb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                for (i in 0 until 500) {
+                    val exp = (origL[1500 + i] / 32768f * 32767f).roundToInt()
+                    assertTrue("Clamped sample mismatch at $i", abs(sb.get(i * 2).toInt() - exp) <= 2)
+                }
+            }
+        }
+    }
 }
