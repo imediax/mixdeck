@@ -10,9 +10,16 @@ namespace mixdeck {
 namespace {
 constexpr const char* kTag = "MixDeckAudio";
 constexpr float kPiHalf = 1.5707963267948966f;
+
+inline int16_t floatToPcm16(float v) noexcept {
+    const float c = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<int16_t>(std::lrintf(c * 32767.0f));
+}
 } // namespace
 
 AudioEngine::AudioEngine() {
+    eq_[0].init(static_cast<float>(kCanonicalSampleRate));
+    eq_[1].init(static_cast<float>(kCanonicalSampleRate));
     deckA_.startFeeder();
     deckB_.startFeeder();
 }
@@ -130,17 +137,59 @@ void AudioEngine::setDeckSyncEnabled(int deckIndex, bool enabled) noexcept {
     }
 }
 
+void AudioEngine::setEq(int deckIndex, float low, float mid, float high) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    eqLow_[deckIndex].store(std::clamp(low, 0.0f, 1.0f), std::memory_order_relaxed);
+    eqMid_[deckIndex].store(std::clamp(mid, 0.0f, 1.0f), std::memory_order_relaxed);
+    eqHigh_[deckIndex].store(std::clamp(high, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void AudioEngine::setEqKill(int deckIndex, bool lowKill, bool midKill, bool highKill) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    const uint32_t mask = (lowKill ? 1u : 0u) | (midKill ? 2u : 0u) | (highKill ? 4u : 0u);
+    eqKillMask_[deckIndex].store(mask, std::memory_order_relaxed);
+}
+
+void AudioEngine::setFilter(int deckIndex, float value) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    filterVal_[deckIndex].store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void AudioEngine::setFxParams(int deckIndex, int fxType, bool enabled, float xParam, float yWetDry, float beatDiv, bool targetMaster) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    fxType_[deckIndex].store(std::clamp(fxType, 0, 4), std::memory_order_relaxed);
+    fxEnabled_[deckIndex].store(enabled, std::memory_order_relaxed);
+    fxX_[deckIndex].store(std::clamp(xParam, 0.0f, 1.0f), std::memory_order_relaxed);
+    fxY_[deckIndex].store(std::clamp(yWetDry, 0.0f, 1.0f), std::memory_order_relaxed);
+    fxBeatDiv_[deckIndex].store(std::clamp(beatDiv, 0.125f, 1.0f), std::memory_order_relaxed);
+    fxTargetMaster_[deckIndex].store(targetMaster, std::memory_order_relaxed);
+}
+
+void AudioEngine::startRecording() noexcept {
+    recordingFrames_.store(0, std::memory_order_relaxed);
+    recordingActive_.store(true, std::memory_order_release);
+}
+
+void AudioEngine::stopRecording() noexcept {
+    recordingActive_.store(false, std::memory_order_release);
+}
+
+int32_t AudioEngine::drainRecordingPcm(int16_t* dst, int32_t maxSamples) noexcept {
+    if (!dst || maxSamples <= 0) return 0;
+    return static_cast<int32_t>(recordRing_.read(dst, static_cast<size_t>(maxSamples)));
+}
+
 void AudioEngine::computeCrossfaderGains(float xf, int curve, float& gainA, float& gainB) const noexcept {
     switch (curve) {
-        case 1: // Linear
+        case 1:
             gainA = 1.0f - xf;
             gainB = xf;
             break;
-        case 2: // Sharp scratch cut (full until outer 10%)
+        case 2:
             gainA = xf <= 0.90f ? 1.0f : (1.0f - xf) / 0.10f;
             gainB = xf >= 0.10f ? 1.0f : xf / 0.10f;
             break;
-        case 0: // Smooth constant-power
+        case 0:
         default:
             gainA = std::cos(xf * kPiHalf);
             gainB = std::sin(xf * kPiHalf);
@@ -164,7 +213,6 @@ void AudioEngine::updateSyncCoordinator() noexcept {
     }
     const double mEffBpm = mBpm * static_cast<double>(master.effectiveRatio());
     double ratio = mEffBpm / sBpm;
-    // Smart half/double-time octave folding minimizing |log2(ratio)|
     const double candidates[3] = {ratio * 0.5, ratio, ratio * 2.0};
     double bestRatio = ratio;
     double bestLog = std::fabs(std::log2(std::max(0.01, ratio)));
@@ -208,6 +256,35 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     const float volA = channelVol_[0].load(std::memory_order_relaxed);
     const float volB = channelVol_[1].load(std::memory_order_relaxed);
 
+    const uint32_t kMaskA = eqKillMask_[0].load(std::memory_order_relaxed);
+    const uint32_t kMaskB = eqKillMask_[1].load(std::memory_order_relaxed);
+    const float eqAL = LinkwitzRileyEq3::knobToGain(eqLow_[0].load(std::memory_order_relaxed), (kMaskA & 1u) != 0);
+    const float eqAM = LinkwitzRileyEq3::knobToGain(eqMid_[0].load(std::memory_order_relaxed), (kMaskA & 2u) != 0);
+    const float eqAH = LinkwitzRileyEq3::knobToGain(eqHigh_[0].load(std::memory_order_relaxed), (kMaskA & 4u) != 0);
+    const float eqBL = LinkwitzRileyEq3::knobToGain(eqLow_[1].load(std::memory_order_relaxed), (kMaskB & 1u) != 0);
+    const float eqBM = LinkwitzRileyEq3::knobToGain(eqMid_[1].load(std::memory_order_relaxed), (kMaskB & 2u) != 0);
+    const float eqBH = LinkwitzRileyEq3::knobToGain(eqHigh_[1].load(std::memory_order_relaxed), (kMaskB & 4u) != 0);
+
+    const float fltA = filterVal_[0].load(std::memory_order_relaxed);
+    const float fltB = filterVal_[1].load(std::memory_order_relaxed);
+
+    const int fxTypeA = fxType_[0].load(std::memory_order_relaxed);
+    const int fxTypeB = fxType_[1].load(std::memory_order_relaxed);
+    const bool fxEnA = fxEnabled_[0].load(std::memory_order_relaxed);
+    const bool fxEnB = fxEnabled_[1].load(std::memory_order_relaxed);
+    const float fxXA = fxX_[0].load(std::memory_order_relaxed);
+    const float fxXB = fxX_[1].load(std::memory_order_relaxed);
+    const float fxYA = fxY_[0].load(std::memory_order_relaxed);
+    const float fxYB = fxY_[1].load(std::memory_order_relaxed);
+    const float fxDivA = fxBeatDiv_[0].load(std::memory_order_relaxed);
+    const float fxDivB = fxBeatDiv_[1].load(std::memory_order_relaxed);
+    const bool fxMasterA = fxTargetMaster_[0].load(std::memory_order_relaxed);
+    const bool fxMasterB = fxTargetMaster_[1].load(std::memory_order_relaxed);
+
+    const float bpmA = deckA_.effectiveBpm() > 10.0f ? deckA_.effectiveBpm() : 120.0f;
+    const float bpmB = deckB_.effectiveBpm() > 10.0f ? deckB_.effectiveBpm() : 120.0f;
+    const bool isRec = recordingActive_.load(std::memory_order_relaxed);
+
     float peakAL = 0.0f, peakAR = 0.0f;
     float peakBL = 0.0f, peakBR = 0.0f;
     float peakML = 0.0f, peakMR = 0.0f;
@@ -222,26 +299,69 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             const int32_t idxL = i * 2;
             const int32_t idxR = idxL + 1;
 
-            const float aL = deckABuf_[idxL] * volA;
-            const float aR = deckABuf_[idxR] * volA;
-            const float bL = deckBBuf_[idxL] * volB;
-            const float bR = deckBBuf_[idxR] * volB;
+            // Deck A: EQ -> Filter -> Pre-fader FX -> Channel Vol -> Crossfader
+            float aL, aR;
+            eq_[0].process(deckABuf_[idxL], deckABuf_[idxR], eqAL, eqAM, eqAH, aL, aR);
+            filter_[0].process(aL, aR, fltA, aL, aR);
+            if (!fxMasterA) {
+                fx_[0].processPreFader(fxTypeA, fxEnA, fxXA, fxYA, fxDivA, bpmA, aL, aR, aL, aR);
+            }
+            const float aPreFaderL = aL * volA * xfGainA;
+            const float aPreFaderR = aR * volA * xfGainA;
 
-            peakAL = std::max(peakAL, std::fabs(aL));
-            peakAR = std::max(peakAR, std::fabs(aR));
-            peakBL = std::max(peakBL, std::fabs(bL));
-            peakBR = std::max(peakBR, std::fabs(bR));
+            // Deck B: EQ -> Filter -> Pre-fader FX -> Channel Vol -> Crossfader
+            float bL, bR;
+            eq_[1].process(deckBBuf_[idxL], deckBBuf_[idxR], eqBL, eqBM, eqBH, bL, bR);
+            filter_[1].process(bL, bR, fltB, bL, bR);
+            if (!fxMasterB) {
+                fx_[1].processPreFader(fxTypeB, fxEnB, fxXB, fxYB, fxDivB, bpmB, bL, bR, bL, bR);
+            }
+            const float bPreFaderL = bL * volB * xfGainB;
+            const float bPreFaderR = bR * volB * xfGainB;
 
-            // Soft-knee tanh limiter prevents harsh digital clipping
-            const float mL = std::tanh(aL * xfGainA + bL * xfGainB);
-            const float mR = std::tanh(aR * xfGainA + bR * xfGainB);
+            peakAL = std::max(peakAL, std::fabs(aL * volA));
+            peakAR = std::max(peakAR, std::fabs(aR * volA));
+            peakBL = std::max(peakBL, std::fabs(bL * volB));
+            peakBR = std::max(peakBR, std::fabs(bR * volB));
+
+            float sumL = aPreFaderL + bPreFaderL;
+            float sumR = aPreFaderR + bPreFaderR;
+
+            // Post-fader FX wet returns (allows Echo & Reverb tails to ring out cleanly!)
+            float wetAL = 0.0f, wetAR = 0.0f, wetBL = 0.0f, wetBR = 0.0f;
+            if (!fxMasterA) {
+                fx_[0].processPostFaderSend(fxTypeA, fxEnA, fxXA, fxYA, fxDivA, bpmA, aPreFaderL, aPreFaderR, wetAL, wetAR);
+            } else {
+                fx_[0].processPreFader(fxTypeA, fxEnA, fxXA, fxYA, fxDivA, bpmA, sumL, sumR, sumL, sumR);
+                fx_[0].processPostFaderSend(fxTypeA, fxEnA, fxXA, fxYA, fxDivA, bpmA, sumL, sumR, wetAL, wetAR);
+            }
+            if (!fxMasterB) {
+                fx_[1].processPostFaderSend(fxTypeB, fxEnB, fxXB, fxYB, fxDivB, bpmB, bPreFaderL, bPreFaderR, wetBL, wetBR);
+            } else {
+                fx_[1].processPreFader(fxTypeB, fxEnB, fxXB, fxYB, fxDivB, bpmB, sumL, sumR, sumL, sumR);
+                fx_[1].processPostFaderSend(fxTypeB, fxEnB, fxXB, fxYB, fxDivB, bpmB, sumL, sumR, wetBL, wetBR);
+            }
+
+            // Soft-knee tanh master limiter prevents harsh digital clipping
+            const float mL = std::tanh(sumL + wetAL + wetBL);
+            const float mR = std::tanh(sumR + wetAR + wetBR);
 
             const int32_t outIdx = (offset + i) * 2;
             out[outIdx] = mL;
             out[outIdx + 1] = mR;
 
+            if (isRec) {
+                recordScratch_[idxL] = floatToPcm16(mL);
+                recordScratch_[idxR] = floatToPcm16(mR);
+            }
+
             peakML = std::max(peakML, std::fabs(mL));
             peakMR = std::max(peakMR, std::fabs(mR));
+        }
+
+        if (isRec) {
+            const size_t wrote = recordRing_.write(recordScratch_, static_cast<size_t>(chunk) * kChannels);
+            recordingFrames_.fetch_add(static_cast<int64_t>(wrote / kChannels), std::memory_order_relaxed);
         }
 
         offset += chunk;
@@ -257,8 +377,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
 }
 
 void AudioEngine::fillTelemetry(double* outArray, int length) const noexcept {
-    // 28 doubles: 12 per deck + 4 global
-    if (length < 28) return;
+    if (length < 29) return;
     const DeckTelemetrySnapshot a = deckA_.snapshotTelemetry();
     const DeckTelemetrySnapshot b = deckB_.snapshotTelemetry();
 
@@ -284,6 +403,7 @@ void AudioEngine::fillTelemetry(double* outArray, int length) const noexcept {
     outArray[25] = static_cast<double>(masterVuRight_.load(std::memory_order_relaxed));
     outArray[26] = static_cast<double>(a.vuLeft);
     outArray[27] = static_cast<double>(b.vuLeft);
+    outArray[28] = static_cast<double>(recordingFrames_.load(std::memory_order_relaxed));
 }
 
 } // namespace mixdeck

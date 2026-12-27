@@ -49,6 +49,17 @@ class NativeAudioEngine @Inject constructor() {
     fun setLoop(deckIndex: Int, startFrame: Long, endFrame: Long, bars: Float) = nativeSetLoop(deckIndex, startFrame, endFrame, bars)
     fun clearLoop(deckIndex: Int) = nativeClearLoop(deckIndex)
 
+    fun setEq(deckIndex: Int, low: Float, mid: Float, high: Float) = nativeSetEq(deckIndex, low, mid, high)
+    fun setEqKill(deckIndex: Int, lowKill: Boolean, midKill: Boolean, highKill: Boolean) =
+        nativeSetEqKill(deckIndex, lowKill, midKill, highKill)
+    fun setFilter(deckIndex: Int, value: Float) = nativeSetFilter(deckIndex, value)
+    fun setFxParams(deckIndex: Int, fxType: Int, enabled: Boolean, xParam: Float, yWetDry: Float, beatDiv: Float, targetMaster: Boolean) =
+        nativeSetFxParams(deckIndex, fxType, enabled, xParam, yWetDry, beatDiv, targetMaster)
+
+    fun startRecording() = nativeStartRecording()
+    fun stopRecording() = nativeStopRecording()
+    fun drainRecordingPcm(dst: ShortArray): Int = nativeDrainRecordingPcm(dst)
+
     fun readTelemetry(out: DoubleArray) = nativeReadTelemetry(out)
 
     private external fun nativeInit(): Boolean
@@ -81,9 +92,16 @@ class NativeAudioEngine @Inject constructor() {
     private external fun nativeSetPitchBend(deckIndex: Int, nudge: Float)
     private external fun nativeSetLoop(deckIndex: Int, startFrame: Long, endFrame: Long, bars: Float)
     private external fun nativeClearLoop(deckIndex: Int)
+    private external fun nativeSetEq(deckIndex: Int, low: Float, mid: Float, high: Float)
+    private external fun nativeSetEqKill(deckIndex: Int, lowKill: Boolean, midKill: Boolean, highKill: Boolean)
+    private external fun nativeSetFilter(deckIndex: Int, value: Float)
+    private external fun nativeSetFxParams(deckIndex: Int, fxType: Int, enabled: Boolean, xParam: Float, yWetDry: Float, beatDiv: Float, targetMaster: Boolean)
+    private external fun nativeStartRecording()
+    private external fun nativeStopRecording()
+    private external fun nativeDrainRecordingPcm(dstArray: ShortArray): Int
     private external fun nativeReadTelemetry(outArray: DoubleArray)
 
     companion object {
-        const val TELEMETRY_SIZE = 28
+        const val TELEMETRY_SIZE = 29
     }
 }

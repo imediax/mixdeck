@@ -186,6 +186,48 @@ Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeClearLoop(JNIEnv*, jobject, ji
 }
 
 JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetEq(JNIEnv*, jobject, jint deckIndex, jfloat low, jfloat mid, jfloat high) {
+    if (gEngine) gEngine->setEq(deckIndex, low, mid, high);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetEqKill(JNIEnv*, jobject, jint deckIndex, jboolean lowKill, jboolean midKill, jboolean highKill) {
+    if (gEngine) gEngine->setEqKill(deckIndex, lowKill == JNI_TRUE, midKill == JNI_TRUE, highKill == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetFilter(JNIEnv*, jobject, jint deckIndex, jfloat value) {
+    if (gEngine) gEngine->setFilter(deckIndex, value);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetFxParams(
+    JNIEnv*, jobject, jint deckIndex, jint fxType, jboolean enabled, jfloat xParam, jfloat yWetDry, jfloat beatDiv, jboolean targetMaster) {
+    if (gEngine) gEngine->setFxParams(deckIndex, fxType, enabled == JNI_TRUE, xParam, yWetDry, beatDiv, targetMaster == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeStartRecording(JNIEnv*, jobject) {
+    if (gEngine) gEngine->startRecording();
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeStopRecording(JNIEnv*, jobject) {
+    if (gEngine) gEngine->stopRecording();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeDrainRecordingPcm(JNIEnv* env, jobject, jshortArray dstArray) {
+    if (!gEngine || !dstArray) return 0;
+    const jsize len = env->GetArrayLength(dstArray);
+    jshort* ptr = env->GetShortArrayElements(dstArray, nullptr);
+    if (!ptr) return 0;
+    const jint read = gEngine->drainRecordingPcm(ptr, static_cast<int32_t>(len));
+    env->ReleaseShortArrayElements(dstArray, ptr, 0);
+    return read;
+}
+
+JNIEXPORT void JNICALL
 Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeReadTelemetry(JNIEnv* env, jobject, jdoubleArray outArray) {
     if (!gEngine || !outArray) return;
     const jsize len = env->GetArrayLength(outArray);

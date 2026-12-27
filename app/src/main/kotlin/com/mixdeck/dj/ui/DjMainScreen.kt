@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
@@ -64,6 +66,10 @@ import com.mixdeck.dj.model.SyncMode
 import com.mixdeck.dj.ui.browser.FolderBrowserSheet
 import com.mixdeck.dj.ui.deck.BeatGridEditDrawer
 import com.mixdeck.dj.ui.deck.JogWheel
+import com.mixdeck.dj.ui.fx.LiveFxPanel
+import com.mixdeck.dj.ui.mixer.LandscapeCenterMixer
+import com.mixdeck.dj.ui.mixer.PortraitMixerPanel
+import com.mixdeck.dj.ui.pads.PerformancePadsPanel
 import com.mixdeck.dj.ui.theme.MixDeckColors
 import com.mixdeck.dj.ui.waveforms.ParallelWaveformStack
 
@@ -94,10 +100,10 @@ fun DjMainScreen(
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    var activePortraitTab by remember { mutableStateOf(PortraitTab.GRID) }
+    var activePortraitTab by remember { mutableStateOf(PortraitTab.MIXER) }
     var selectedEditDeck by remember { mutableStateOf(DeckId.A) }
-    var landscapeTabA by remember { mutableStateOf(LandscapeDeckTab.GRID) }
-    var landscapeTabB by remember { mutableStateOf(LandscapeDeckTab.GRID) }
+    var landscapeTabA by remember { mutableStateOf(LandscapeDeckTab.PADS) }
+    var landscapeTabB by remember { mutableStateOf(LandscapeDeckTab.FX) }
 
     LaunchedEffect(session.statusMessage) {
         val msg = session.statusMessage ?: return@LaunchedEffect
@@ -248,6 +254,38 @@ private fun PortraitLayout(
                 DeckSelectorRow(selectedDeck = selectedDeck, onSelect = onSelectDeck)
             }
             when (activeTab) {
+                PortraitTab.MIXER -> {
+                    PortraitMixerPanel(
+                        deckA = session.deckA,
+                        deckB = session.deckB,
+                        mixer = session.mixer,
+                        onEqChange = viewModel::setEq,
+                        onToggleKill = viewModel::toggleEqKill,
+                        onFilterChange = viewModel::setFilter,
+                        onVolumeChange = viewModel::setChannelVolume,
+                    )
+                }
+                PortraitTab.PADS -> {
+                    val d = session.deck(selectedDeck)
+                    val accent = if (selectedDeck == DeckId.A) MixDeckColors.DeckA else MixDeckColors.DeckB
+                    PerformancePadsPanel(
+                        deck = d,
+                        accent = accent,
+                        onHotCueTap = { viewModel.onHotCueTap(d.id, it) },
+                        onHotCueClear = { viewModel.clearHotCue(d.id, it) },
+                        onToggleLoop = { viewModel.toggleAutoLoop(d.id, it) },
+                        onClearLoop = { viewModel.clearLoop(d.id) },
+                    )
+                }
+                PortraitTab.FX -> {
+                    val d = session.deck(selectedDeck)
+                    val accent = if (selectedDeck == DeckId.A) MixDeckColors.DeckA else MixDeckColors.DeckB
+                    LiveFxPanel(
+                        deck = d,
+                        accent = accent,
+                        onUpdateFx = { viewModel.updateFx(d.id, it) },
+                    )
+                }
                 PortraitTab.GRID -> {
                     val d = session.deck(selectedDeck)
                     val accent = if (selectedDeck == DeckId.A) MixDeckColors.DeckA else MixDeckColors.DeckB
@@ -258,25 +296,9 @@ private fun PortraitLayout(
                         onResetAuto = { viewModel.resetAutoBeatGrid(d.id) },
                     )
                 }
-                PortraitTab.MIXER -> {
-                    Row(
-                        modifier = Modifier.fillMaxSize().padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("DECK A VOL ${(session.deckA.channelVolume * 100).toInt()}%", color = MixDeckColors.DeckA, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            Slider(value = session.deckA.channelVolume, onValueChange = { viewModel.setChannelVolume(DeckId.A, it) }, valueRange = 0f..1.25f)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("DECK B VOL ${(session.deckB.channelVolume * 100).toInt()}%", color = MixDeckColors.DeckB, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            Slider(value = session.deckB.channelVolume, onValueChange = { viewModel.setChannelVolume(DeckId.B, it) }, valueRange = 0f..1.25f)
-                        }
-                    }
-                }
-                else -> {
+                PortraitTab.STEMS -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("${activeTab.label} arrives in next milestone", color = MixDeckColors.TextMuted, fontSize = 12.sp)
+                        Text("AI Stem Separation loads in Milestone 4", color = MixDeckColors.TextMuted, fontSize = 12.sp)
                     }
                 }
             }
@@ -330,43 +352,37 @@ private fun LandscapeLayout(
                 viewModel = viewModel,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
             )
-            // Center Mixer Column
-            Column(
+            // Center Mixer Column (3-Band EQ + Kills + Filter + VU + Crossfader)
+            LandscapeCenterMixer(
+                deckA = session.deckA,
+                deckB = session.deckB,
+                onEqChange = viewModel::setEq,
+                onToggleKill = viewModel::toggleEqKill,
+                onFilterChange = viewModel::setFilter,
+                onVolumeChange = viewModel::setChannelVolume,
+                crossfaderSlot = {
+                    CrossfaderBar(
+                        value = session.mixer.crossfader,
+                        curve = session.mixer.crossfaderCurve,
+                        onValueChange = viewModel::setCrossfader,
+                        onCycleCurve = {
+                            val next = when (session.mixer.crossfaderCurve) {
+                                CrossfaderCurve.SMOOTH -> CrossfaderCurve.LINEAR
+                                CrossfaderCurve.LINEAR -> CrossfaderCurve.SHARP_CUT
+                                CrossfaderCurve.SHARP_CUT -> CrossfaderCurve.SMOOTH
+                            }
+                            viewModel.setCrossfaderCurve(next)
+                        },
+                        compact = true,
+                    )
+                },
                 modifier = Modifier
-                    .width(172.dp)
+                    .width(156.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(8.dp))
                     .background(MixDeckColors.Surface)
-                    .border(0.5.dp, MixDeckColors.Divider, RoundedCornerShape(8.dp))
-                    .padding(6.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("MIXER", color = MixDeckColors.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("A", color = MixDeckColors.DeckA, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        Slider(value = session.deckA.channelVolume, onValueChange = { viewModel.setChannelVolume(DeckId.A, it) }, valueRange = 0f..1.25f)
-                    }
-                    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("B", color = MixDeckColors.DeckB, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        Slider(value = session.deckB.channelVolume, onValueChange = { viewModel.setChannelVolume(DeckId.B, it) }, valueRange = 0f..1.25f)
-                    }
-                }
-                CrossfaderBar(
-                    value = session.mixer.crossfader,
-                    curve = session.mixer.crossfaderCurve,
-                    onValueChange = viewModel::setCrossfader,
-                    onCycleCurve = {
-                        val next = when (session.mixer.crossfaderCurve) {
-                            CrossfaderCurve.SMOOTH -> CrossfaderCurve.LINEAR
-                            CrossfaderCurve.LINEAR -> CrossfaderCurve.SHARP_CUT
-                            CrossfaderCurve.SHARP_CUT -> CrossfaderCurve.SMOOTH
-                        }
-                        viewModel.setCrossfaderCurve(next)
-                    },
-                    compact = true,
-                )
-            }
+                    .border(0.5.dp, MixDeckColors.Divider, RoundedCornerShape(8.dp)),
+            )
             LandscapeDeckColumn(
                 deck = session.deckB,
                 accent = MixDeckColors.DeckB,
@@ -404,7 +420,7 @@ private fun LandscapeDeckColumn(
                 accent = accent,
                 onScratch = { t, v -> viewModel.setScratchState(deck.id, t, v) },
                 onPitchBend = { viewModel.setPitchBend(deck.id, it) },
-                modifier = Modifier.size(92.dp),
+                modifier = Modifier.size(72.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
@@ -439,13 +455,31 @@ private fun LandscapeDeckColumn(
                 }
             }
         }
-        if (activeTab == LandscapeDeckTab.GRID) {
-            BeatGridEditDrawer(
-                deck = deck,
-                accent = accent,
-                onUpdateGrid = { bpm, db, save -> viewModel.updateBeatGrid(deck.id, bpm, db, save) },
-                onResetAuto = { viewModel.resetAutoBeatGrid(deck.id) },
-            )
+        Box(modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+            when (activeTab) {
+                LandscapeDeckTab.PADS -> PerformancePadsPanel(
+                    deck = deck,
+                    accent = accent,
+                    onHotCueTap = { viewModel.onHotCueTap(deck.id, it) },
+                    onHotCueClear = { viewModel.clearHotCue(deck.id, it) },
+                    onToggleLoop = { viewModel.toggleAutoLoop(deck.id, it) },
+                    onClearLoop = { viewModel.clearLoop(deck.id) },
+                )
+                LandscapeDeckTab.FX -> LiveFxPanel(
+                    deck = deck,
+                    accent = accent,
+                    onUpdateFx = { viewModel.updateFx(deck.id, it) },
+                )
+                LandscapeDeckTab.GRID -> BeatGridEditDrawer(
+                    deck = deck,
+                    accent = accent,
+                    onUpdateGrid = { bpm, db, save -> viewModel.updateBeatGrid(deck.id, bpm, db, save) },
+                    onResetAuto = { viewModel.resetAutoBeatGrid(deck.id) },
+                )
+                LandscapeDeckTab.STEMS -> Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                    Text("AI Stems load in Milestone 4", color = MixDeckColors.TextMuted, fontSize = 10.sp)
+                }
+            }
         }
     }
 }
@@ -643,6 +677,49 @@ private fun TopAppHeader(
             fontSize = if (compact) 12.sp else 14.sp,
             modifier = Modifier.weight(1f),
         )
+        // Live Master Mix Recorder Controls
+        val rec = session.recording
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(end = 6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (rec.isRecording) MixDeckColors.KillRed else MixDeckColors.SurfaceElevated)
+                    .clickable { viewModel.toggleRecording() }
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (rec.isRecording) Color.White else MixDeckColors.KillRed),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = if (rec.isRecording) TempoSyncMath.formatDuration(rec.elapsedMs) else "REC",
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Text(
+                text = rec.format.label,
+                color = if (rec.isRecording) MixDeckColors.TextMuted else MixDeckColors.DeckA,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MixDeckColors.Background)
+                    .border(0.5.dp, MixDeckColors.Divider, RoundedCornerShape(4.dp))
+                    .clickable(enabled = !rec.isRecording) { viewModel.toggleRecordingFormat() }
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
+            )
+        }
         // Sync mode toggle: BPM vs GRID
         Row(
             modifier = Modifier

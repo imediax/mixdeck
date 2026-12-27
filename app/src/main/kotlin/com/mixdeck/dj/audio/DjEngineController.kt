@@ -88,18 +88,23 @@ class DjEngineController @Inject constructor(
         telemetryJob = appScope.launch {
             while (isActive) {
                 nativeEngine.readTelemetry(telemetryBuf)
-                _session.update { state ->
-                    val nextA = applyTelemetry(state.deckA, 0, telemetryBuf[26].toFloat())
-                    val nextB = applyTelemetry(state.deckB, 12, telemetryBuf[27].toFloat())
-                    state.copy(
-                        deckA = nextA,
-                        deckB = nextB,
-                        mixer = state.mixer.copy(
-                            masterVuLeft = telemetryBuf[24].toFloat(),
-                            masterVuRight = telemetryBuf[25].toFloat(),
-                        ),
-                    )
-                }
+        val recordingFrames = telemetryBuf[28].toLong()
+        val recElapsedMs = (recordingFrames * 1000L) / AudioConstants.SAMPLE_RATE
+        _session.update { state ->
+            val nextA = applyTelemetry(state.deckA, 0, telemetryBuf[26].toFloat())
+            val nextB = applyTelemetry(state.deckB, 12, telemetryBuf[27].toFloat())
+            state.copy(
+                deckA = nextA,
+                deckB = nextB,
+                mixer = state.mixer.copy(
+                    masterVuLeft = telemetryBuf[24].toFloat(),
+                    masterVuRight = telemetryBuf[25].toFloat(),
+                ),
+                recording = if (state.recording.isRecording) {
+                    state.recording.copy(elapsedMs = recElapsedMs)
+                } else state.recording,
+            )
+        }
                 delay(16L) // ~60Hz UI state updates
             }
         }
@@ -360,6 +365,95 @@ class DjEngineController @Inject constructor(
         val v = volume.coerceIn(0f, 1.5f)
         nativeEngine.setChannelVolume(deckId.index, v)
         updateDeck(deckId) { it.copy(channelVolume = v) }
+    }
+
+    fun setEq(deckId: DeckId, low: Float, mid: Float, high: Float) {
+        val l = low.coerceIn(0f, 1f)
+        val m = mid.coerceIn(0f, 1f)
+        val h = high.coerceIn(0f, 1f)
+        nativeEngine.setEq(deckId.index, l, m, h)
+        updateDeck(deckId) { it.copy(eqLow = l, eqMid = m, eqHigh = h) }
+    }
+
+    fun toggleEqKill(deckId: DeckId, band: Int) {
+        val d = _session.value.deck(deckId)
+        val lk = if (band == 0) !d.eqLowKill else d.eqLowKill
+        val mk = if (band == 1) !d.eqMidKill else d.eqMidKill
+        val hk = if (band == 2) !d.eqHighKill else d.eqHighKill
+        nativeEngine.setEqKill(deckId.index, lk, mk, hk)
+        updateDeck(deckId) { it.copy(eqLowKill = lk, eqMidKill = mk, eqHighKill = hk) }
+    }
+
+    fun setFilter(deckId: DeckId, value: Float) {
+        val f = value.coerceIn(0f, 1f)
+        nativeEngine.setFilter(deckId.index, f)
+        updateDeck(deckId) { it.copy(filterValue = f) }
+    }
+
+    fun updateFx(deckId: DeckId, fx: com.mixdeck.dj.model.FxSlotState) {
+        nativeEngine.setFxParams(deckId.index, fx.type.id, fx.enabled, fx.xParam, fx.yWetDry, fx.beatDivision, fx.targetMaster)
+        updateDeck(deckId) { it.copy(fx = fx) }
+    }
+
+    fun onHotCueTap(deckId: DeckId, slot: Int) {
+        if (slot !in 0..3) return
+        val deck = _session.value.deck(deckId)
+        val track = deck.track ?: return
+        val existing = deck.hotCues.getOrNull(slot)
+        if (existing != null) {
+            val target = if (_session.value.mixer.syncMode == SyncMode.GRID && deck.isPlaying && deck.beatGrid != null) {
+                TempoSyncMath.computeQuantizedFrame(existing.framePosition, deck.beatGrid.bpm, deck.beatGrid.downbeatFrame, deck.totalFrames)
+            } else existing.framePosition
+            seekFrame(deckId, target)
+            if (!deck.isPlaying) {
+                nativeEngine.play(deckId.index)
+                updateDeck(deckId) { it.copy(isPlaying = true) }
+                updateForegroundServiceState()
+            }
+        } else {
+            val pos = if (_session.value.mixer.syncMode == SyncMode.GRID && deck.beatGrid != null) {
+                TempoSyncMath.computeQuantizedFrame(deck.playheadFrame, deck.beatGrid.bpm, deck.beatGrid.downbeatFrame, deck.totalFrames)
+            } else deck.playheadFrame
+            val cue = com.mixdeck.dj.model.HotCue(slot, pos, com.mixdeck.dj.model.HotCue.SLOT_COLORS[slot])
+            updateDeck(deckId) { d ->
+                val list = d.hotCues.toMutableList()
+                list[slot] = cue
+                d.copy(hotCues = list)
+            }
+            appScope.launch { repository.saveHotCue(track.trackHash, cue) }
+        }
+    }
+
+    fun clearHotCue(deckId: DeckId, slot: Int) {
+        if (slot !in 0..3) return
+        val track = _session.value.deck(deckId).track ?: return
+        updateDeck(deckId) { d ->
+            val list = d.hotCues.toMutableList()
+            list[slot] = null
+            d.copy(hotCues = list)
+        }
+        appScope.launch { repository.deleteHotCue(track.trackHash, slot) }
+    }
+
+    fun toggleAutoLoop(deckId: DeckId, bars: Float) {
+        val deck = _session.value.deck(deckId)
+        if (deck.loop.active && kotlin.math.abs(deck.loop.bars - bars) < 0.01f) {
+            clearLoop(deckId)
+            return
+        }
+        val grid = deck.beatGrid
+        val startFrame = if (_session.value.mixer.syncMode == SyncMode.GRID && grid != null) {
+            TempoSyncMath.computeQuantizedFrame(deck.playheadFrame, grid.bpm, grid.downbeatFrame, deck.totalFrames)
+        } else deck.playheadFrame
+        val endFrame = TempoSyncMath.computeLoopEndFrame(startFrame, grid?.bpm ?: 120.0, bars)
+            .coerceAtMost(deck.totalFrames.coerceAtLeast(startFrame + 1024L))
+        nativeEngine.setLoop(deckId.index, startFrame, endFrame, bars)
+        updateDeck(deckId) { it.copy(loop = com.mixdeck.dj.model.LoopState(true, bars, startFrame, endFrame)) }
+    }
+
+    fun clearLoop(deckId: DeckId) {
+        nativeEngine.clearLoop(deckId.index)
+        updateDeck(deckId) { it.copy(loop = com.mixdeck.dj.model.LoopState()) }
     }
 
     fun setCrossfader(position: Float) {

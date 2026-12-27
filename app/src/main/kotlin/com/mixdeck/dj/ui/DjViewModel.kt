@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mixdeck.dj.analysis.TrackAnalysisCoordinator
 import com.mixdeck.dj.audio.DjEngineController
+import com.mixdeck.dj.audio.MixRecorderController
 import com.mixdeck.dj.data.TrackRepository
 import com.mixdeck.dj.model.BrowserFolderItem
 import com.mixdeck.dj.model.CrossfaderCurve
@@ -12,7 +13,9 @@ import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DjSessionState
 import com.mixdeck.dj.model.FolderAnalysisProgress
 import com.mixdeck.dj.model.FolderRoot
+import com.mixdeck.dj.model.FxSlotState
 import com.mixdeck.dj.model.PitchRange
+import com.mixdeck.dj.model.RecordingFormat
 import com.mixdeck.dj.model.SyncMode
 import com.mixdeck.dj.model.TrackMetadata
 import com.mixdeck.dj.model.TrackSortOrder
@@ -42,6 +45,7 @@ class DjViewModel @Inject constructor(
     private val engine: DjEngineController,
     private val repository: TrackRepository,
     private val analysisCoordinator: TrackAnalysisCoordinator,
+    private val recorder: MixRecorderController,
 ) : ViewModel() {
 
     val session: StateFlow<DjSessionState> = engine.session
@@ -167,5 +171,20 @@ class DjViewModel @Inject constructor(
     fun updateBeatGrid(deckId: DeckId, bpm: Double, downbeatFrame: Long, saveToDb: Boolean) =
         engine.updateBeatGridLive(deckId, bpm, downbeatFrame, saveToDb)
     fun resetAutoBeatGrid(deckId: DeckId) = analysisCoordinator.reanalyzeAutoBeatGrid(deckId)
+
+    fun setEq(deckId: DeckId, low: Float, mid: Float, high: Float) = engine.setEq(deckId, low, mid, high)
+    fun toggleEqKill(deckId: DeckId, band: Int) = engine.toggleEqKill(deckId, band)
+    fun setFilter(deckId: DeckId, value: Float) = engine.setFilter(deckId, value)
+    fun updateFx(deckId: DeckId, fx: FxSlotState) = engine.updateFx(deckId, fx)
+    fun onHotCueTap(deckId: DeckId, slot: Int) = engine.onHotCueTap(deckId, slot)
+    fun clearHotCue(deckId: DeckId, slot: Int) = engine.clearHotCue(deckId, slot)
+    fun toggleAutoLoop(deckId: DeckId, bars: Float) = engine.toggleAutoLoop(deckId, bars)
+    fun clearLoop(deckId: DeckId) = engine.clearLoop(deckId)
+    fun toggleRecording() = recorder.toggleRecording()
+    fun toggleRecordingFormat() {
+        val cur = session.value.recording.format
+        recorder.setFormat(if (cur == RecordingFormat.WAV) RecordingFormat.AAC else RecordingFormat.WAV)
+    }
+
     fun clearStatusMessage() = engine.postStatus(null)
 }
