@@ -18,6 +18,7 @@ private class FakeStemCacheDao : StemCacheDao {
     val map = LinkedHashMap<String, StemCacheEntity>()
 
     override suspend fun getByHash(trackHash: String): StemCacheEntity? = map[trackHash]
+    override suspend fun getByHashes(hashes: List<String>): List<StemCacheEntity> = hashes.mapNotNull { map[it] }
     override suspend fun getAllOldestFirst(): List<StemCacheEntity> = map.values.sortedBy { it.lastAccessedMs }
     override suspend fun getTotalSizeBytes(): Long = map.values.sumOf { it.sizeBytes }
     override suspend fun upsert(entity: StemCacheEntity) { map[entity.trackHash] = entity }

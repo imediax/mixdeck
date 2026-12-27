@@ -52,18 +52,25 @@ class TrackRepository @Inject constructor(
 
     suspend fun enrichWithCachedMetadata(tracks: List<TrackMetadata>): List<TrackMetadata> = withContext(ioDispatcher) {
         if (tracks.isEmpty()) return@withContext emptyList()
-        val analyses = trackAnalysisDao.getByHashes(tracks.map { it.trackHash }).associateBy { it.trackHash }
+        val hashes = tracks.map { it.trackHash }.distinct()
+        val analyses = HashMap<String, TrackAnalysisEntity>(hashes.size)
+        val cachedStems = HashSet<String>()
+        for (chunk in hashes.chunked(500)) {
+            trackAnalysisDao.getByHashes(chunk).forEach { analyses[it.trackHash] = it }
+            stemCacheDao.getByHashes(chunk).forEach { cachedStems.add(it.trackHash) }
+        }
         tracks.map { t ->
             val a = analyses[t.trackHash]
-            val stem = stemCacheDao.getByHash(t.trackHash)
             t.copy(
+                artist = a?.artist?.takeIf { it.isNotBlank() } ?: t.artist,
+                durationMs = a?.durationMs?.takeIf { it > 0L } ?: t.durationMs,
                 bpm = a?.bpm ?: t.bpm,
                 downbeatFrame = a?.downbeatFrame ?: t.downbeatFrame,
                 isUserEditedGrid = a?.isUserEditedGrid ?: false,
                 camelotKey = a?.camelotKey ?: t.camelotKey,
                 musicalKey = a?.musicalKey ?: t.musicalKey,
                 peaksFilePath = a?.peaksFilePath,
-                hasStemsCached = stem != null,
+                hasStemsCached = t.trackHash in cachedStems,
             )
         }
     }

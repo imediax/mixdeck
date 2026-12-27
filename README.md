@@ -5,7 +5,7 @@ An ad-free, subscription-free Android two-deck DJ mixing app built with Kotlin, 
 ## Direct APK Download
 
 - **Latest release:** [github.com/imediax/mixdeck/releases/latest](https://github.com/imediax/mixdeck/releases/latest)
-- **v1.0.0 (`arm64-v8a`):** [MixDeck-v1.0.0-arm64.apk](https://github.com/imediax/mixdeck/releases/download/v1.0.0/MixDeck-v1.0.0-arm64.apk)
+- **v1.0.1 (`arm64-v8a`):** [MixDeck-v1.0.1-arm64.apk](https://github.com/imediax/mixdeck/releases/download/v1.0.1/MixDeck-v1.0.1-arm64.apk)
 
 Requires Android 10 (API 29) or newer on an `arm64-v8a` device.
 
@@ -22,7 +22,7 @@ Requires Android 10 (API 29) or newer on an `arm64-v8a` device.
   - 4 live FX (**Echo**, **Flanger**, **Reverb**, slip-mode **Beat Roll**) with XY touch pad and Latch mode
   - Lock-free master **WAV / AAC** mix recorder exporting directly to `Music/MixDeck/`
 - **On-Device AI Stem Separation:** Split local MP3/WAV tracks into **Vocals**, **Drums**, **Bass**, and **Other** stems using ONNX Runtime Mobile (`htdemucs_fp16weights.onnx`, XNNPACK acceleration on Android 15+ with automatic CPU fallback), cached locally and hot-swapped live into the active C++ deck in phase with playback. Includes simultaneous dual-deck stem controls in Portrait mode.
-- **Local Folder Browser:** Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`) picker with recursive subfolder navigation, search, and sorting by BPM, Key, Title, or Date Added.
+- **Local Folder Browser:** Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`) picker with instant large-folder listing (zero per-file blocking metadata reads), recursive subfolder navigation, search, and sorting by BPM, Key, Title, or Date Added. Supports **MP3, WAV, M4A/AAC, FLAC, and OGG/Opus** (including fragmented DASH MP4 / HE-AAC files saved with `.mp3` extensions).
 
 ## AI Stem Model Setup
 

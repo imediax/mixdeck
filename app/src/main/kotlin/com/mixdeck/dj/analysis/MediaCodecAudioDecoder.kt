@@ -5,16 +5,16 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.util.Log
 import com.mixdeck.dj.model.AudioConstants
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.BufferedOutputStream
-import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.floor
@@ -267,7 +267,36 @@ class MediaCodecAudioDecoder @Inject constructor(
         if (tmp.exists()) tmp.delete()
 
         val totalFrames = try {
-            val decodedFrames = decodeWavFastPath(uri, tmp) ?: decodeWithMediaCodec(uri, tmp)
+            val wavFrames = decodeWavFastPath(uri, tmp)
+            val decodedFrames = if (wavFrames != null) {
+                Log.i(TAG, "Decoded '$displayName' via WAV fast path: $wavFrames frames")
+                wavFrames
+            } else {
+                var primaryErr: Throwable? = null
+                val primaryFrames = try {
+                    decodeWithMediaCodec(uri, tmp, displayName)
+                } catch (t: Throwable) {
+                    primaryErr = t
+                    Log.w(TAG, "Primary MediaCodec decode failed for '$displayName' (${t.javaClass.simpleName}: ${t.message})", t)
+                    0L
+                }
+                if (primaryFrames > 0L) {
+                    primaryFrames
+                } else {
+                    if (tmp.exists()) tmp.delete()
+                    val fmp4Frames = try {
+                        decodeFragmentedMp4Fallback(uri, tmp, displayName)
+                    } catch (ft: Throwable) {
+                        Log.w(TAG, "Fragmented MP4 fallback failed for '$displayName' (${ft.javaClass.simpleName}: ${ft.message})", ft)
+                        throw primaryErr ?: ft
+                    }
+                    when {
+                        fmp4Frames != null && fmp4Frames > 0L -> fmp4Frames
+                        primaryErr != null -> throw primaryErr
+                        else -> throw IllegalStateException("Decoded audio is empty")
+                    }
+                }
+            }
             if (decodedFrames <= 0L) {
                 throw IllegalStateException("Decoded audio is empty")
             }
@@ -279,6 +308,7 @@ class MediaCodecAudioDecoder @Inject constructor(
             pruneOldPcmCaches()
             decodedFrames
         } catch (t: Throwable) {
+            Log.e(TAG, "decodeToCanonicalPcm failed for '$displayName'", t)
             if (tmp.exists()) tmp.delete()
             throw t
         }
@@ -335,7 +365,7 @@ class MediaCodecAudioDecoder @Inject constructor(
         return resampler.framesWritten.takeIf { it > 0L }
     }
 
-    private fun decodeWithMediaCodec(uri: Uri, outTmp: File): Long {
+    private fun decodeWithMediaCodec(uri: Uri, outTmp: File, displayName: String): Long {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r")
             ?: throw IllegalStateException("Cannot open audio file (permission lost?)")
 
@@ -361,22 +391,52 @@ class MediaCodecAudioDecoder @Inject constructor(
 
                 extractor.selectTrack(audioTrackIndex)
                 val mime = format.getString(MediaFormat.KEY_MIME)!!
-                var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                } else AudioConstants.SAMPLE_RATE
+                var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                } else 2
                 var pcmEncoding = AudioConstants.PCM_ENCODING_16BIT
                 if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                     pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
                 }
 
+                val csd0Raw = format.getByteBuffer("csd-0")?.let { buf ->
+                    val dup = buf.duplicate()
+                    ByteArray(dup.remaining()).also { dup.get(it) }
+                }
+                val configureFormat = if (mime == "audio/mp4a-latm" && csd0Raw != null) {
+                    val cleanCsd0 = FragmentedMp4Demuxer.sanitizeAacCsd0(csd0Raw)
+                    val coreSr = FragmentedMp4Demuxer.coreSampleRateFromAacCsd0(cleanCsd0, sampleRate)
+                    sampleRate = coreSr
+                    Log.i(
+                        TAG,
+                        "Sanitizing AAC format for '$displayName': sr=$coreSr ch=$channels csd0=${csd0Raw.size}->${cleanCsd0.size}B",
+                    )
+                    MediaFormat.createAudioFormat(mime, coreSr, channels).apply {
+                        setByteBuffer("csd-0", ByteBuffer.wrap(cleanCsd0))
+                        setInteger(MediaFormat.KEY_IS_ADTS, 0)
+                    }
+                } else {
+                    format
+                }
+
                 var resampler = StreamingPcmResampler(sampleRate, AudioConstants.SAMPLE_RATE)
+                var totalFramesWritten = 0L
                 codec = MediaCodec.createDecoderByType(mime)
                 val decoder = codec!!
-                decoder.configure(format, null, null, 0)
+                Log.i(
+                    TAG,
+                    "Primary MediaCodec '$displayName': mime=$mime sr=$sampleRate ch=$channels codec=${decoder.name} csd0=${csd0Raw?.size ?: 0}B",
+                )
+                decoder.configure(configureFormat, null, null, 0)
                 decoder.start()
 
                 val bufferInfo = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
+                var eosRetryCount = 0
                 var floatScratch = FloatArray(8192)
 
                 BufferedOutputStream(FileOutputStream(outTmp), 65536).use { out ->
@@ -385,12 +445,13 @@ class MediaCodecAudioDecoder @Inject constructor(
                             val inIdx = decoder.dequeueInputBuffer(10_000)
                             if (inIdx >= 0) {
                                 val inBuf = decoder.getInputBuffer(inIdx)!!
+                                inBuf.clear()
                                 val sampleSize = extractor.readSampleData(inBuf, 0)
                                 if (sampleSize < 0) {
                                     decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                     sawInputEos = true
                                 } else {
-                                    decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                    decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime.coerceAtLeast(0L), 0)
                                     extractor.advance()
                                 }
                             }
@@ -398,10 +459,21 @@ class MediaCodecAudioDecoder @Inject constructor(
 
                         val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000)
                         when {
+                            outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                                if (sawInputEos && ++eosRetryCount >= 200) {
+                                    Log.w(TAG, "EOS wait timeout for '$displayName' after $totalFramesWritten frames")
+                                    sawOutputEos = true
+                                }
+                            }
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                eosRetryCount = 0
                                 val newFmt = decoder.outputFormat
-                                val newSr = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                                val newCh = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                val newSr = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                } else sampleRate
+                                val newCh = if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                } else channels
                                 if (newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                                     pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                                 }
@@ -412,6 +484,7 @@ class MediaCodecAudioDecoder @Inject constructor(
                                 channels = newCh
                             }
                             outIdx >= 0 -> {
+                                eosRetryCount = 0
                                 val outBuf = decoder.getOutputBuffer(outIdx)
                                 if (outBuf != null && bufferInfo.size > 0) {
                                     outBuf.position(bufferInfo.offset)
@@ -429,6 +502,7 @@ class MediaCodecAudioDecoder @Inject constructor(
                                         extractCodecBufferToStereoFloats(outBuf, frames, channels, isFloat, floatScratch)
                                         resampler.processStereoFloats(floatScratch, frames) { bytes, len ->
                                             out.write(bytes, 0, len)
+                                            totalFramesWritten += len / AudioConstants.BYTES_PER_FRAME
                                         }
                                     }
                                 }
@@ -441,12 +515,145 @@ class MediaCodecAudioDecoder @Inject constructor(
                     }
                     out.flush()
                 }
-                return resampler.framesWritten
+                Log.i(TAG, "Primary MediaCodec finished '$displayName': $totalFramesWritten frames (outSr=$sampleRate ch=$channels)")
+                return totalFramesWritten
             }
         } finally {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun decodeFragmentedMp4Fallback(uri: Uri, outTmp: File, displayName: String): Long? {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        var codec: MediaCodec? = null
+        try {
+            pfd.use {
+                FileInputStream(it.fileDescriptor).use { fis ->
+                    val source = FileChannelByteSource(fis.channel)
+                    val track = FragmentedMp4Demuxer.parse(source) ?: return null
+
+                    var sampleRate = track.sampleRate
+                    var channels = track.channels
+                    var pcmEncoding = AudioConstants.PCM_ENCODING_16BIT
+                    var resampler = StreamingPcmResampler(sampleRate, AudioConstants.SAMPLE_RATE)
+                    var totalFramesWritten = 0L
+
+                    val fmt = MediaFormat.createAudioFormat(track.mime, sampleRate, channels).apply {
+                        setByteBuffer("csd-0", ByteBuffer.wrap(track.csd0))
+                        setInteger(MediaFormat.KEY_IS_ADTS, 0)
+                    }
+                    codec = MediaCodec.createDecoderByType(track.mime)
+                    val decoder = codec!!
+                    Log.i(
+                        TAG,
+                        "FragmentedMp4 fallback '$displayName': samples=${track.samples.size} sr=$sampleRate ch=$channels csd0=${track.csd0.size}B codec=${decoder.name}",
+                    )
+                    decoder.configure(fmt, null, null, 0)
+                    decoder.start()
+
+                    val bufferInfo = MediaCodec.BufferInfo()
+                    var sampleIndex = 0
+                    var sawInputEos = false
+                    var sawOutputEos = false
+                    var eosRetryCount = 0
+                    var readScratch = ByteArray(8192)
+                    var floatScratch = FloatArray(8192)
+
+                    BufferedOutputStream(FileOutputStream(outTmp), 65536).use { out ->
+                        while (!sawOutputEos) {
+                            if (!sawInputEos) {
+                                val inIdx = decoder.dequeueInputBuffer(10_000)
+                                if (inIdx >= 0) {
+                                    val inBuf = decoder.getInputBuffer(inIdx)!!
+                                    inBuf.clear()
+                                    if (sampleIndex >= track.samples.size) {
+                                        decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                        sawInputEos = true
+                                    } else {
+                                        val s = track.samples[sampleIndex++]
+                                        if (s.size > readScratch.size) {
+                                            readScratch = ByteArray(s.size)
+                                        }
+                                        val n = source.readFully(s.fileOffset, readScratch, 0, s.size)
+                                        if (n <= 0) {
+                                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                            sawInputEos = true
+                                        } else {
+                                            val toPut = min(n, inBuf.remaining())
+                                            inBuf.put(readScratch, 0, toPut)
+                                            decoder.queueInputBuffer(inIdx, 0, toPut, s.ptsUs.coerceAtLeast(0L), 0)
+                                        }
+                                    }
+                                }
+                            }
+
+                            val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                            when {
+                                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                                    if (sawInputEos && ++eosRetryCount >= 200) {
+                                        Log.w(TAG, "fMP4 EOS timeout for '$displayName' after $totalFramesWritten frames")
+                                        sawOutputEos = true
+                                    }
+                                }
+                                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                    eosRetryCount = 0
+                                    val newFmt = decoder.outputFormat
+                                    val newSr = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                        newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                    } else sampleRate
+                                    val newCh = if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                        newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                    } else channels
+                                    if (newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                        pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                    }
+                                    if (newSr != sampleRate) {
+                                        sampleRate = newSr
+                                        resampler = StreamingPcmResampler(sampleRate, AudioConstants.SAMPLE_RATE)
+                                    }
+                                    channels = newCh
+                                }
+                                outIdx >= 0 -> {
+                                    eosRetryCount = 0
+                                    val outBuf = decoder.getOutputBuffer(outIdx)
+                                    if (outBuf != null && bufferInfo.size > 0) {
+                                        outBuf.position(bufferInfo.offset)
+                                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                        outBuf.order(ByteOrder.LITTLE_ENDIAN)
+
+                                        val isFloat = pcmEncoding == AudioConstants.PCM_ENCODING_FLOAT
+                                        val bps = if (isFloat) 4 else 2
+                                        val frameBytes = channels.coerceAtLeast(1) * bps
+                                        val frames = bufferInfo.size / frameBytes
+                                        if (frames > 0) {
+                                            if (floatScratch.size < frames * 2) {
+                                                floatScratch = FloatArray(frames * 2)
+                                            }
+                                            extractCodecBufferToStereoFloats(outBuf, frames, channels, isFloat, floatScratch)
+                                            resampler.processStereoFloats(floatScratch, frames) { bytes, len ->
+                                                out.write(bytes, 0, len)
+                                                totalFramesWritten += len / AudioConstants.BYTES_PER_FRAME
+                                            }
+                                        }
+                                    }
+                                    decoder.releaseOutputBuffer(outIdx, false)
+                                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                        sawOutputEos = true
+                                    }
+                                }
+                            }
+                        }
+                        out.flush()
+                    }
+                    Log.i(TAG, "FragmentedMp4 fallback finished '$displayName': $totalFramesWritten frames (outSr=$sampleRate ch=$channels)")
+                    return totalFramesWritten
+                }
+            }
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
         }
     }
 
@@ -503,6 +710,8 @@ class MediaCodecAudioDecoder @Inject constructor(
     }
 
     companion object {
+        private const val TAG = "MixDeckDecoder"
+
         fun convertWavBytesToStereoFloats(
             src: ByteArray,
             frames: Int,

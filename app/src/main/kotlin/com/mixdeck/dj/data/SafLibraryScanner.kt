@@ -2,7 +2,6 @@ package com.mixdeck.dj.data
 
 import android.content.Context
 import android.content.Intent
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
@@ -116,8 +115,23 @@ class SafLibraryScanner @Inject constructor(
     private fun isSupportedAudio(name: String, mime: String): Boolean {
         val lowerName = name.lowercase(Locale.US)
         val lowerMime = mime.lowercase(Locale.US)
-        return lowerName.endsWith(".mp3") || lowerName.endsWith(".wav") ||
-            lowerMime == "audio/mpeg" || lowerMime == "audio/wav" || lowerMime == "audio/x-wav"
+        return lowerName.endsWith(".mp3") ||
+            lowerName.endsWith(".wav") ||
+            lowerName.endsWith(".m4a") ||
+            lowerName.endsWith(".aac") ||
+            lowerName.endsWith(".flac") ||
+            lowerName.endsWith(".ogg") ||
+            lowerName.endsWith(".opus") ||
+            lowerMime == "audio/mpeg" ||
+            lowerMime == "audio/wav" ||
+            lowerMime == "audio/x-wav" ||
+            lowerMime == "audio/mp4" ||
+            lowerMime == "audio/mp4a-latm" ||
+            lowerMime == "audio/aac" ||
+            lowerMime == "audio/flac" ||
+            lowerMime == "audio/ogg" ||
+            lowerMime == "audio/opus" ||
+            lowerMime == "audio/webm"
     }
 
     private fun buildTrackMetadata(
@@ -129,32 +143,15 @@ class SafLibraryScanner @Inject constructor(
     ): TrackMetadata {
         val uriStr = uri.toString()
         val hash = computeTrackHash(uriStr, size, modified)
+        val title = displayName.substringBeforeLast('.').ifBlank { displayName }
 
-        var title = displayName.substringBeforeLast('.')
-        var artist = ""
-        var durationMs = 0L
-
-        val mmr = MediaMetadataRetriever()
-        try {
-            mmr.setDataSource(context, uri)
-            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                ?.takeIf { it.isNotBlank() }?.let { title = it.trim() }
-            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                ?.takeIf { it.isNotBlank() }?.let { artist = it.trim() }
-            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()?.let { durationMs = it }
-        } catch (_: Exception) {
-            // Keep filename-based metadata even if tag container is unusual
-        } finally {
-            try { mmr.release() } catch (_: Exception) {}
-        }
-
+        // Avoid per-file MediaMetadataRetriever calls during directory scans so large folders open instantaneously.
         return TrackMetadata(
             uriString = uriStr,
             trackHash = hash,
             title = title,
-            artist = artist,
-            durationMs = durationMs,
+            artist = "",
+            durationMs = 0L,
             fileSizeBytes = size,
             lastModifiedMs = modified,
             folderUri = folderUri,

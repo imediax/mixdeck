@@ -2,6 +2,7 @@ package com.mixdeck.dj.audio
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import com.mixdeck.dj.analysis.MediaCodecAudioDecoder
 import com.mixdeck.dj.data.TrackRepository
 import com.mixdeck.dj.di.AppScope
@@ -221,13 +222,19 @@ class DjEngineController @Inject constructor(
                 }
                 onLoaded?.invoke(enrichedTrack, decoded.pcmFile, decoded.totalFrames)
             } catch (t: Throwable) {
+                Log.e("MixDeckEngine", "Failed to load '${track.title}' on Deck ${deckId.name}", t)
+                val friendlyMsg = if (isOutOfSpace(t)) {
+                    "Storage full — free up space on device"
+                } else {
+                    t.message ?: "Failed to load track"
+                }
                 updateDeck(deckId) {
                     it.copy(
                         isLoading = false,
-                        loadError = t.message ?: "Failed to load track",
+                        loadError = friendlyMsg,
                     )
                 }
-                postStatus("Load failed: ${t.message ?: "unknown error"}")
+                postStatus("Load failed: $friendlyMsg")
             }
         }
     }
@@ -738,4 +745,16 @@ class DjEngineController @Inject constructor(
     }
 
     fun getNativeEngine(): NativeAudioEngine = nativeEngine
+
+    private fun isOutOfSpace(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            val msg = cur.message ?: ""
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
 }

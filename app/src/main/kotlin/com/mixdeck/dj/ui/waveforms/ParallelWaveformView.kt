@@ -197,9 +197,14 @@ private fun DeckWaveHeader(
             fontWeight = FontWeight.Black,
             fontSize = 10.sp,
         )
+        val err = deck.loadError
         Text(
-            text = deck.track?.title ?: "Empty Deck",
-            color = if (deck.track != null) MixDeckColors.TextPrimary else MixDeckColors.TextMuted,
+            text = if (err != null) "ERR: $err" else (deck.track?.title ?: "Empty Deck"),
+            color = when {
+                err != null -> MixDeckColors.KillRed
+                deck.track != null -> MixDeckColors.TextPrimary
+                else -> MixDeckColors.TextMuted
+            },
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

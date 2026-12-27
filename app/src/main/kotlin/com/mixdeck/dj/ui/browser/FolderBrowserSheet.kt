@@ -253,7 +253,7 @@ fun FolderBrowserSheet(
                             Text("No music folders added yet", color = MixDeckColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "Pick any folder containing MP3 or WAV files. Access is remembered offline.",
+                                "Pick any folder containing MP3, WAV, M4A, FLAC, or OGG files. Access is remembered offline.",
                                 color = MixDeckColors.TextSecondary,
                                 fontSize = 12.sp,
                             )
@@ -307,7 +307,7 @@ fun FolderBrowserSheet(
                         if (filteredTracks.isEmpty() && state.subfolders.isEmpty()) {
                             item {
                                 Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                                    Text("No MP3 or WAV files found here", color = MixDeckColors.TextSecondary, fontSize = 13.sp)
+                                    Text("No supported audio files found here", color = MixDeckColors.TextSecondary, fontSize = 13.sp)
                                 }
                             }
                         }
@@ -350,7 +350,9 @@ private fun TrackBrowserRow(
                 if (track.artist.isNotBlank()) {
                     Text(track.artist, color = MixDeckColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text(TempoSyncMath.formatDuration(track.durationMs), color = MixDeckColors.TextMuted, fontSize = 10.sp)
+                if (track.durationMs > 0L) {
+                    Text(TempoSyncMath.formatDuration(track.durationMs), color = MixDeckColors.TextMuted, fontSize = 10.sp)
+                }
                 track.bpm?.let {
                     Text("${TempoSyncMath.formatBpm(it)} BPM", color = MixDeckColors.DeckA, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }

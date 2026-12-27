@@ -56,6 +56,9 @@ interface StemCacheDao {
     @Query("SELECT * FROM stem_cache WHERE trackHash = :trackHash")
     suspend fun getByHash(trackHash: String): StemCacheEntity?
 
+    @Query("SELECT * FROM stem_cache WHERE trackHash IN (:hashes)")
+    suspend fun getByHashes(hashes: List<String>): List<StemCacheEntity>
+
     @Query("SELECT * FROM stem_cache ORDER BY lastAccessedMs ASC")
     suspend fun getAllOldestFirst(): List<StemCacheEntity>
 
