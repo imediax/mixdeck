@@ -3,11 +3,15 @@ package com.mixdeck.dj.stems
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.content.Context
+import android.os.Build
+import android.util.Log
 import com.mixdeck.dj.audio.DjEngineController
 import com.mixdeck.dj.data.StemCacheDao
 import com.mixdeck.dj.di.AppScope
 import com.mixdeck.dj.di.StemDispatcher
+import com.mixdeck.dj.model.AudioConstants
 import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.StemSeparationState
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -18,7 +22,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
-import java.nio.FloatBuffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.max
@@ -50,88 +55,205 @@ class OnnxStemSeparator @Inject constructor(
         val pcmPath = track.pcmCachePath ?: return true
         val modelPath = modelManager.getReadyModelPath() ?: return false
 
-        // Cancel any previous separation on this deck slot
         activeJobs[deckId.index]?.cancel()
 
         val trackHash = track.trackHash
-        val expectedFrames = deck.totalFrames
+        val pcmFile = File(pcmPath)
+        val fileFrames = pcmFile.length() / AudioConstants.BYTES_PER_FRAME
+        val expectedFrames = if (deck.totalFrames > 0L) deck.totalFrames else fileFrames
+        if (fileFrames != expectedFrames) {
+            Log.w(TAG, "Frame count mismatch before split: deck=$expectedFrames file=$fileFrames")
+        }
+
         engine.updateStemSeparationState(deckId, trackHash, StemSeparationState.Running(0f, 0, 1))
         engine.updateForegroundServiceState("Separating stems for ${track.title}…", dataSync = true)
 
         activeJobs[deckId.index] = appScope.launch(stemDispatcher) {
             try {
-                // Fast check if valid cache already exists
                 val cached = cacheManager.getValidStemPaths(trackHash, expectedFrames)
                 if (cached != null) {
                     engine.hotSwapDeckStems(deckId, trackHash, cached)
                     return@launch
                 }
 
-                val pcmFile = File(pcmPath)
+                Log.i(TAG, "Starting stem split deck=${deckId.name} track='${track.title}' frames=$fileFrames model=$modelPath (API ${Build.VERSION.SDK_INT})")
                 val stemFiles = cacheManager.getStemFiles(trackHash)
                 val env = OrtEnvironment.getEnvironment()
-                val session = createOptimizedSession(env, modelPath)
                 val outFlat = FloatArray(
                     OverlapAddProcessor.NUM_STEMS * OverlapAddProcessor.NUM_CHANNELS * OverlapAddProcessor.N_SAMPLES,
                 )
                 val inputShape = longArrayOf(1L, 2L, OverlapAddProcessor.N_SAMPLES.toLong())
+                val directInputFb = ByteBuffer
+                    .allocateDirect(OverlapAddProcessor.NUM_CHANNELS * OverlapAddProcessor.N_SAMPLES * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
 
-                session.use { ort ->
-                    val writtenFrames = OverlapAddProcessor.process(
+                // Try accelerated provider first, with guaranteed runtime fallback to plain multi-threaded CPU
+                val writtenFrames = try {
+                    runSeparationWithProvider(
+                        env = env,
+                        modelPath = modelPath,
                         pcmFile = pcmFile,
-                        outputWavFiles = stemFiles,
-                        shouldCancel = { !isActive },
-                        onProgress = { progress, chunk, total ->
-                            engine.updateStemSeparationState(
-                                deckId,
-                                trackHash,
-                                StemSeparationState.Running(progress, chunk, total),
-                            )
-                            engine.updateForegroundServiceState(
-                                "Splitting stems (${(progress * 100).toInt()}%) — ${track.title}",
-                                dataSync = true,
-                            )
-                        },
-                        inferChunk = { mixPlanar ->
-                            OnnxTensor.createTensor(env, FloatBuffer.wrap(mixPlanar), inputShape).use { tensor ->
-                                ort.run(mapOf("mix" to tensor)).use { result ->
-                                    val outTensor = result[0] as OnnxTensor
-                                    val fb = outTensor.floatBuffer
-                                    fb.rewind()
-                                    fb.get(outFlat)
-                                    outFlat
-                                }
-                            }
-                        },
+                        stemFiles = stemFiles,
+                        outFlat = outFlat,
+                        inputShape = inputShape,
+                        directInputFb = directInputFb,
+                        providerMode = preferredProviderMode(),
+                        deckId = deckId,
+                        trackHash = trackHash,
+                        trackTitle = track.title,
                     )
-                    if (writtenFrames != expectedFrames) {
-                        throw IllegalStateException("Stem length mismatch ($writtenFrames vs $expectedFrames)")
-                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Accelerated provider failed (${t.javaClass.simpleName}: ${t.message}), retrying on plain CPU", t)
+                    stemFiles.forEach { if (it.exists()) it.delete() }
+                    runSeparationWithProvider(
+                        env = env,
+                        modelPath = modelPath,
+                        pcmFile = pcmFile,
+                        stemFiles = stemFiles,
+                        outFlat = outFlat,
+                        inputShape = inputShape,
+                        directInputFb = directInputFb,
+                        providerMode = ProviderMode.CPU_ONLY,
+                        deckId = deckId,
+                        trackHash = trackHash,
+                        trackTitle = track.title,
+                    )
                 }
 
-                val paths = cacheManager.markComplete(trackHash, expectedFrames)
+                if (writtenFrames != fileFrames) {
+                    throw IllegalStateException("Stem length mismatch ($writtenFrames vs $fileFrames)")
+                }
+
+                val paths = cacheManager.markComplete(trackHash, fileFrames)
                 val pinned = setOfNotNull(
                     engine.session.value.deckA.track?.trackHash,
                     engine.session.value.deckB.track?.trackHash,
                 )
                 cacheManager.evictIfOverLimit(pinned)
+                Log.i(TAG, "Stem split complete deck=${deckId.name} frames=$fileFrames — hot-swapping")
                 engine.hotSwapDeckStems(deckId, trackHash, paths)
             } catch (_: CancellationException) {
+                Log.i(TAG, "Stem split cancelled deck=${deckId.name}")
                 cacheManager.getStemDir(trackHash).deleteRecursively()
                 engine.updateStemSeparationState(deckId, trackHash, StemSeparationState.Idle)
             } catch (t: Throwable) {
+                Log.e(TAG, "Stem separation failed on deck=${deckId.name}", t)
                 cacheManager.getStemDir(trackHash).deleteRecursively()
+                val shortMsg = (t.message ?: t.javaClass.simpleName).take(120)
                 engine.updateStemSeparationState(
                     deckId,
                     trackHash,
-                    StemSeparationState.Failed(t.message ?: "Separation failed"),
+                    StemSeparationState.Failed(shortMsg),
                 )
-                engine.postStatus("Stem split failed: ${t.message ?: "error"}")
+                engine.postStatus("Stem split failed: $shortMsg")
             } finally {
                 engine.updateForegroundServiceState()
             }
         }
         return true
+    }
+
+    private enum class ProviderMode { XNNPACK, NNAPI, CPU_ONLY }
+
+    private fun preferredProviderMode(): ProviderMode =
+        // NNAPI is deprecated on Android 15+ (API 35+) and frequently breaks FP16 HTDemucs subgraphs on Tensor SoCs
+        if (Build.VERSION.SDK_INT >= 35) ProviderMode.XNNPACK else ProviderMode.NNAPI
+
+    private fun runSeparationWithProvider(
+        env: OrtEnvironment,
+        modelPath: String,
+        pcmFile: File,
+        stemFiles: List<File>,
+        outFlat: FloatArray,
+        inputShape: LongArray,
+        directInputFb: java.nio.FloatBuffer,
+        providerMode: ProviderMode,
+        deckId: DeckId,
+        trackHash: String,
+        trackTitle: String,
+    ): Long {
+        val threads = max(2, Runtime.getRuntime().availableProcessors() / 2)
+        val session = createSession(env, modelPath, providerMode, threads)
+        session.use { ort ->
+            val inputName = if ("mix" in ort.inputNames) "mix" else ort.inputNames.first()
+            val outInfo = ort.outputInfo.entries.firstOrNull()
+            val inInfo = ort.inputInfo[inputName]?.info as? TensorInfo
+            Log.i(
+                TAG,
+                "ORT session ready mode=$providerMode threads=$threads in='$inputName':${inInfo?.shape?.contentToString()} out='${outInfo?.key}':${(outInfo?.value?.info as? TensorInfo)?.shape?.contentToString()}",
+            )
+
+            return OverlapAddProcessor.process(
+                pcmFile = pcmFile,
+                outputWavFiles = stemFiles,
+                shouldCancel = { !appScope.isActive || activeJobs[deckId.index]?.isCancelled == true },
+                onProgress = { progress, chunk, total ->
+                    Log.i(TAG, "Chunk $chunk/$total (${(progress * 100).toInt()}%) complete on $providerMode")
+                    engine.updateStemSeparationState(
+                        deckId,
+                        trackHash,
+                        StemSeparationState.Running(progress, chunk, total),
+                    )
+                    engine.updateForegroundServiceState(
+                        "Splitting stems (${(progress * 100).toInt()}%) — $trackTitle",
+                        dataSync = true,
+                    )
+                },
+                inferChunk = { mixPlanar ->
+                    val t0 = System.currentTimeMillis()
+                    directInputFb.clear()
+                    directInputFb.put(mixPlanar)
+                    directInputFb.rewind()
+                    OnnxTensor.createTensor(env, directInputFb, inputShape).use { tensor ->
+                        ort.run(mapOf(inputName to tensor)).use { result ->
+                            val outTensor = result[0] as OnnxTensor
+                            val fb = outTensor.floatBuffer
+                            fb.rewind()
+                            val remaining = fb.remaining()
+                            if (remaining != outFlat.size) {
+                                throw IllegalStateException("Unexpected stems output length: $remaining (expected ${outFlat.size})")
+                            }
+                            fb.get(outFlat)
+                            Log.d(TAG, "Chunk inferred in ${System.currentTimeMillis() - t0} ms")
+                            outFlat
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun createSession(
+        env: OrtEnvironment,
+        modelPath: String,
+        mode: ProviderMode,
+        threads: Int,
+    ): OrtSession = try {
+        OrtSession.SessionOptions().use { opts ->
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            opts.setIntraOpNumThreads(threads)
+            when (mode) {
+                ProviderMode.XNNPACK -> {
+                    opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+                ProviderMode.NNAPI -> {
+                    opts.addNnapi()
+                }
+                ProviderMode.CPU_ONLY -> Unit
+            }
+            env.createSession(modelPath, opts)
+        }
+    } catch (t: Throwable) {
+        if (mode == ProviderMode.CPU_ONLY) throw t
+        Log.w(TAG, "Failed creating session with $mode (${t.message}), falling back to CPU_ONLY")
+        OrtSession.SessionOptions().use { opts ->
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            opts.setIntraOpNumThreads(threads)
+            env.createSession(modelPath, opts)
+        }
     }
 
     fun cancelSeparation(deckId: DeckId) {
@@ -141,22 +263,7 @@ class OnnxStemSeparator @Inject constructor(
         engine.updateStemSeparationState(deckId, hash, StemSeparationState.Idle)
     }
 
-    private fun createOptimizedSession(env: OrtEnvironment, modelPath: String): OrtSession {
-        // Prefer NNAPI acceleration when supported, falling back cleanly to multi-threaded CPU/XNNPACK
-        val threads = max(2, Runtime.getRuntime().availableProcessors() / 2)
-        return try {
-            OrtSession.SessionOptions().use { opts ->
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                opts.setIntraOpNumThreads(threads)
-                opts.addNnapi()
-                env.createSession(modelPath, opts)
-            }
-        } catch (_: Throwable) {
-            OrtSession.SessionOptions().use { opts ->
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                opts.setIntraOpNumThreads(threads)
-                env.createSession(modelPath, opts)
-            }
-        }
+    companion object {
+        private const val TAG = "MixDeckStems"
     }
 }

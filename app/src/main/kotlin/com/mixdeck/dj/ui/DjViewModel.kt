@@ -158,6 +158,7 @@ class DjViewModel @Inject constructor(
     }
 
     fun togglePlayPause(deckId: DeckId) = engine.togglePlayPause(deckId)
+    fun togglePlayBoth() = engine.togglePlayBoth()
     fun onCueDown(deckId: DeckId) = engine.onCueDown(deckId)
     fun onCueUp(deckId: DeckId) = engine.onCueUp(deckId)
     fun seekFrame(deckId: DeckId, frame: Long) = engine.seekFrame(deckId, frame)

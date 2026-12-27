@@ -22,6 +22,8 @@ class NativeAudioEngine @Inject constructor() {
 
     fun play(deckIndex: Int) = nativePlay(deckIndex)
     fun pause(deckIndex: Int) = nativePause(deckIndex)
+    fun playBoth() = nativePlayBoth()
+    fun pauseBoth() = nativePauseBoth()
     fun seekFrame(deckIndex: Int, frame: Long) = nativeSeekFrame(deckIndex, frame)
     fun setCueFrame(deckIndex: Int, frame: Long) = nativeSetCueFrame(deckIndex, frame)
     fun setCuePreview(deckIndex: Int, holding: Boolean) = nativeSetCuePreview(deckIndex, holding)
@@ -71,6 +73,8 @@ class NativeAudioEngine @Inject constructor() {
     private external fun nativeClearStems(deckIndex: Int)
     private external fun nativePlay(deckIndex: Int)
     private external fun nativePause(deckIndex: Int)
+    private external fun nativePlayBoth()
+    private external fun nativePauseBoth()
     private external fun nativeSeekFrame(deckIndex: Int, frame: Long)
     private external fun nativeSetCueFrame(deckIndex: Int, frame: Long)
     private external fun nativeSetCuePreview(deckIndex: Int, holding: Boolean)

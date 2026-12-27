@@ -37,6 +37,9 @@ public:
 
     DeckEngine& deck(int index) noexcept { return index == 0 ? deckA_ : deckB_; }
 
+    void playBoth() noexcept;
+    void pauseBoth() noexcept;
+
     void setChannelVolume(int deckIndex, float volume) noexcept;
     void setCrossfader(float position) noexcept;
     void setCrossfaderCurve(int curveId) noexcept;

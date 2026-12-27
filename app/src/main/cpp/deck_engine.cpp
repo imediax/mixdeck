@@ -145,11 +145,21 @@ void DeckEngine::setCuePreview(bool holding) {
 }
 
 void DeckEngine::setTempoSlider(float sliderNormalized) {
-    tempoSlider_.store(std::clamp(sliderNormalized, -1.0f, 1.0f), std::memory_order_release);
+    const float clamped = std::clamp(sliderNormalized, -1.0f, 1.0f);
+    tempoSlider_.store(clamped, std::memory_order_release);
+    if (!syncActive_.load(std::memory_order_relaxed)) {
+        const float r = clampRatio(1.0f + clamped * pitchRange_.load(std::memory_order_relaxed) + pitchBendNudge_.load(std::memory_order_relaxed));
+        effectiveRatio_.store(r, std::memory_order_release);
+    }
 }
 
 void DeckEngine::setPitchRange(float percent) {
-    pitchRange_.store(std::clamp(percent, 0.01f, 0.50f), std::memory_order_release);
+    const float clamped = std::clamp(percent, 0.01f, 0.50f);
+    pitchRange_.store(clamped, std::memory_order_release);
+    if (!syncActive_.load(std::memory_order_relaxed)) {
+        const float r = clampRatio(1.0f + tempoSlider_.load(std::memory_order_relaxed) * clamped + pitchBendNudge_.load(std::memory_order_relaxed));
+        effectiveRatio_.store(r, std::memory_order_release);
+    }
 }
 
 void DeckEngine::setKeyLock(bool enabled) {
@@ -608,7 +618,14 @@ DeckTelemetrySnapshot DeckEngine::snapshotTelemetry() const noexcept {
     snap.loopActive = loopActiveAtomic_.load(std::memory_order_relaxed);
     snap.loopStartFrame = loopStartAtomic_.load(std::memory_order_relaxed);
     snap.loopEndFrame = loopEndAtomic_.load(std::memory_order_relaxed);
-    snap.effectiveRatio = effectiveRatio_.load(std::memory_order_relaxed);
+    if (snap.isPlaying || scratchTouching_.load(std::memory_order_relaxed)) {
+        snap.effectiveRatio = effectiveRatio_.load(std::memory_order_relaxed);
+    } else {
+        float currentRatio = syncActive_.load(std::memory_order_relaxed)
+            ? (syncRatioOverride_.load(std::memory_order_relaxed) + syncMicroNudge_.load(std::memory_order_relaxed))
+            : (1.0f + tempoSlider_.load(std::memory_order_relaxed) * pitchRange_.load(std::memory_order_relaxed));
+        snap.effectiveRatio = clampRatio(currentRatio + pitchBendNudge_.load(std::memory_order_relaxed));
+    }
 
     const double bpm = baseBpm_.load(std::memory_order_relaxed);
     snap.effectiveBpm = bpm > 0.0 ? static_cast<float>(bpm * snap.effectiveRatio) : 0.0f;

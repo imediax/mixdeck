@@ -168,6 +168,19 @@ private fun DeckStemCompactRow(
                         Text("${(sep.progress * 100).toInt()}% ✕", color = MixDeckColors.TextPrimary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                     }
                 }
+                is StemSeparationState.Failed -> {
+                    Text(
+                        text = "RETRY SPLIT",
+                        color = Color.White,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Black,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(MixDeckColors.KillRed)
+                            .clickable(enabled = deck.track != null, onClick = onSplitClick)
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
                 else -> {
                     Text(
                         text = if (stems.active) "STEMS ON" else "SPLIT STEMS",
@@ -208,6 +221,17 @@ private fun DeckStemCompactRow(
                     .background(if (isInst) MixDeckColors.DeckA else MixDeckColors.SurfaceElevated)
                     .clickable(enabled = stems.stemsAvailable, onClick = onInstrumental)
                     .padding(horizontal = 6.dp, vertical = 3.dp),
+            )
+        }
+
+        // Inline error message if stem separation failed
+        val sepFail = stems.separationState as? StemSeparationState.Failed
+        if (sepFail != null) {
+            Text(
+                text = sepFail.message,
+                color = MixDeckColors.KillRed,
+                fontSize = 9.sp,
+                maxLines = 2,
             )
         }
 

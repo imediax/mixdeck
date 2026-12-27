@@ -232,6 +232,46 @@ class DjEngineController @Inject constructor(
         }
     }
 
+    fun togglePlayBoth() {
+        if (!engineInitialized) startEngine()
+        val state = _session.value
+        val aLoaded = state.deckA.track != null && !state.deckA.isLoading
+        val bLoaded = state.deckB.track != null && !state.deckB.isLoading
+        if (!aLoaded && !bLoaded) {
+            postStatus("Load tracks onto Deck A & B first")
+            return
+        }
+        val bothPlaying = (!aLoaded || state.deckA.isPlaying) && (!bLoaded || state.deckB.isPlaying) &&
+            (state.deckA.isPlaying || state.deckB.isPlaying)
+        if (bothPlaying) {
+            nativeEngine.pauseBoth()
+            _session.update { s ->
+                s.copy(
+                    deckA = s.deckA.copy(isPlaying = false),
+                    deckB = s.deckB.copy(isPlaying = false),
+                )
+            }
+            updateForegroundServiceState()
+        } else {
+            // If synced in GRID mode and starting from paused, align slave to master bar downbeat first
+            if (state.mixer.syncMode == SyncMode.GRID && aLoaded && bLoaded) {
+                if (state.deckB.isSynced && !state.deckB.isPlaying) {
+                    alignSlaveToMaster(DeckId.B, alignToBar = true)
+                } else if (state.deckA.isSynced && !state.deckA.isPlaying) {
+                    alignSlaveToMaster(DeckId.A, alignToBar = true)
+                }
+            }
+            nativeEngine.playBoth()
+            _session.update { s ->
+                s.copy(
+                    deckA = if (aLoaded) s.deckA.copy(isPlaying = true) else s.deckA,
+                    deckB = if (bLoaded) s.deckB.copy(isPlaying = true) else s.deckB,
+                )
+            }
+            updateForegroundServiceState()
+        }
+    }
+
     fun togglePlayPause(deckId: DeckId) {
         if (!engineInitialized) startEngine()
         val deck = _session.value.deck(deckId)

@@ -196,7 +196,7 @@ private fun PortraitLayout(
             compact = false,
         )
 
-        // Side-by-side Tactile Jog Wheels + Pitch + Transport
+        // Side-by-side Tactile Jog Wheels + Pitch + Transport + Centered Play Both Pill
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -221,6 +221,17 @@ private fun PortraitLayout(
                 modifier = Modifier.weight(1f),
             )
         }
+
+        // Dual-Deck Play/Pause Both Strip
+        PlayBothStrip(
+            deckA = session.deckA,
+            deckB = session.deckB,
+            onTogglePlayBoth = viewModel::togglePlayBoth,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MixDeckColors.Background)
+                .padding(bottom = 5.dp),
+        )
 
         // Mode Tabs
         Row(
@@ -384,6 +395,14 @@ private fun LandscapeLayout(
                 onToggleKill = viewModel::toggleEqKill,
                 onFilterChange = viewModel::setFilter,
                 onVolumeChange = viewModel::setChannelVolume,
+                topSlot = {
+                    PlayBothButton(
+                        deckA = session.deckA,
+                        deckB = session.deckB,
+                        onClick = viewModel::togglePlayBoth,
+                        compact = true,
+                    )
+                },
                 crossfaderSlot = {
                     CrossfaderBar(
                         value = session.mixer.crossfader,
@@ -778,6 +797,75 @@ private fun TopAppHeader(
         }
     }
     HorizontalDivider(color = MixDeckColors.Divider)
+}
+
+@Composable
+private fun PlayBothStrip(
+    deckA: DeckState,
+    deckB: DeckState,
+    onTogglePlayBoth: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        PlayBothButton(
+            deckA = deckA,
+            deckB = deckB,
+            onClick = onTogglePlayBoth,
+            compact = false,
+        )
+    }
+}
+
+@Composable
+private fun PlayBothButton(
+    deckA: DeckState,
+    deckB: DeckState,
+    onClick: () -> Unit,
+    compact: Boolean,
+) {
+    val aLoaded = deckA.track != null
+    val bLoaded = deckB.track != null
+    val bothPlaying = (!aLoaded || deckA.isPlaying) && (!bLoaded || deckB.isPlaying) &&
+        (deckA.isPlaying || deckB.isPlaying)
+    val enabled = aLoaded || bLoaded
+    val borderColor = when {
+        bothPlaying -> MixDeckColors.SyncGreen
+        enabled -> MixDeckColors.DeckA
+        else -> MixDeckColors.Divider
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (bothPlaying) MixDeckColors.SyncGreen else MixDeckColors.SurfaceElevated)
+            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = if (compact) 10.dp else 18.dp, vertical = if (compact) 3.dp else 5.dp),
+    ) {
+        Icon(
+            imageVector = if (bothPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+            contentDescription = if (bothPlaying) "Pause both decks" else "Play both decks",
+            tint = when {
+                bothPlaying -> Color.Black
+                enabled -> MixDeckColors.TextPrimary
+                else -> MixDeckColors.TextMuted
+            },
+            modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = if (bothPlaying) "PAUSE A+B" else "PLAY A+B",
+            color = when {
+                bothPlaying -> Color.Black
+                enabled -> MixDeckColors.TextPrimary
+                else -> MixDeckColors.TextMuted
+            },
+            fontSize = if (compact) 9.sp else 10.sp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = 0.6.sp,
+        )
+    }
 }
 
 @Composable

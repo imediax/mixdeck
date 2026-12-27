@@ -108,6 +108,16 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream* /*audioStream*/, oboe::Re
     }
 }
 
+void AudioEngine::playBoth() noexcept {
+    deckA_.play();
+    deckB_.play();
+}
+
+void AudioEngine::pauseBoth() noexcept {
+    deckA_.pause();
+    deckB_.pause();
+}
+
 void AudioEngine::setChannelVolume(int deckIndex, float volume) noexcept {
     if (deckIndex < 0 || deckIndex > 1) return;
     channelVol_[deckIndex].store(std::clamp(volume, 0.0f, 1.5f), std::memory_order_relaxed);

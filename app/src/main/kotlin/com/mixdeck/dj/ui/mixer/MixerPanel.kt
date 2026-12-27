@@ -298,6 +298,7 @@ fun LandscapeCenterMixer(
     onToggleKill: (DeckId, Int) -> Unit,
     onFilterChange: (DeckId, Float) -> Unit,
     onVolumeChange: (DeckId, Float) -> Unit,
+    topSlot: @Composable () -> Unit = {},
     crossfaderSlot: @Composable () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -308,6 +309,7 @@ fun LandscapeCenterMixer(
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        topSlot()
         Row(
             modifier = Modifier.fillMaxWidth().weight(1f),
             horizontalArrangement = Arrangement.SpaceEvenly,

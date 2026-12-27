@@ -84,4 +84,32 @@ class OverlapAddProcessorTest {
             }
         }
     }
+
+    @Test
+    fun exactFrameCountWhenFinalTailIsShorterThanOverlap() {
+        // Reproduces exact bug on 24s (1,058,400 frame) tracks: 3*750=2250, 2250+1000>2400 -> must NOT emit extra duplicate chunk!
+        val nSamples = 1000
+        val overlap = 250
+        val totalFrames = 2400
+
+        val pcm = tempFolder.newFile("tail_short.pcm")
+        FileOutputStream(pcm).use { it.write(ByteArray(totalFrames * 4)) }
+        val stemFiles = listOf("d2.wav", "b2.wav", "o2.wav", "v2.wav").map { tempFolder.newFile(it) }
+        var chunkCalls = 0
+
+        val written = OverlapAddProcessor.process(
+            pcmFile = pcm,
+            outputWavFiles = stemFiles,
+            nSamples = nSamples,
+            overlap = overlap,
+            inferChunk = {
+                chunkCalls++
+                FloatArray(4 * 2 * nSamples)
+            },
+        )
+
+        assertEquals("Expected exactly 3 chunks (0..1000, 750..1750, 1500..2400)", 3, chunkCalls)
+        assertEquals(totalFrames.toLong(), written)
+        stemFiles.forEach { assertEquals(44L + totalFrames * 4L, it.length()) }
+    }
 }

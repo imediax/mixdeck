@@ -81,6 +81,16 @@ Java_com_mixdeck_dj_audio_NativeAudioEngine_nativePause(JNIEnv*, jobject, jint d
 }
 
 JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativePlayBoth(JNIEnv*, jobject) {
+    if (gEngine) gEngine->playBoth();
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativePauseBoth(JNIEnv*, jobject) {
+    if (gEngine) gEngine->pauseBoth();
+}
+
+JNIEXPORT void JNICALL
 Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSeekFrame(JNIEnv*, jobject, jint deckIndex, jlong frame) {
     if (gEngine) gEngine->deck(deckIndex).seekToFrame(static_cast<int64_t>(frame));
 }

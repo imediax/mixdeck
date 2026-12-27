@@ -53,7 +53,11 @@ object OverlapAddProcessor {
         val totalFrames = (pcmFile.length() / AudioConstants.BYTES_PER_FRAME).toInt()
         if (totalFrames <= 0) throw IllegalStateException("PCM cache is empty")
 
-        val nChunks = ((totalFrames + stride - 1) / stride).coerceAtLeast(1)
+        val nChunks = if (totalFrames <= nSamples) {
+            1
+        } else {
+            1 + ((totalFrames - nSamples) + stride - 1) / stride
+        }
         val fade = buildFadeCurve(overlap)
 
         val mixPlanar = FloatArray(NUM_CHANNELS * nSamples)
@@ -153,6 +157,7 @@ object OverlapAddProcessor {
                     }
 
                     onProgress((c + 1).toFloat() / nChunks.toFloat(), c + 1, nChunks)
+                    if (isLast) break
                 }
             }
         } finally {
