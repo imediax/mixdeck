@@ -8,11 +8,13 @@ import com.mixdeck.dj.data.TrackRepository
 import com.mixdeck.dj.di.AppScope
 import com.mixdeck.dj.di.IoDispatcher
 import com.mixdeck.dj.model.AudioConstants
+import com.mixdeck.dj.model.AutoMixPhase
 import com.mixdeck.dj.model.BeatGrid
 import com.mixdeck.dj.model.CrossfaderCurve
 import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DeckState
 import com.mixdeck.dj.model.DjSessionState
+import com.mixdeck.dj.model.FxType
 import com.mixdeck.dj.model.PitchRange
 import com.mixdeck.dj.model.StemId
 import com.mixdeck.dj.model.StemSeparationState
@@ -52,6 +54,20 @@ class DjEngineController @Inject constructor(
     private var engineInitialized = false
     private val telemetryBuf = DoubleArray(NativeAudioEngine.TELEMETRY_SIZE)
 
+    private var onAutoMixTelemetry: ((Int, Float) -> Unit)? = null
+    private var onAutoMixManualOverride: ((String) -> Unit)? = null
+    private var onDeckTrackReplaced: ((DeckId) -> Unit)? = null
+
+    fun setAutoMixListeners(
+        onTelemetry: (Int, Float) -> Unit,
+        onManualOverride: (String) -> Unit,
+        onDeckTrackReplaced: (DeckId) -> Unit,
+    ) {
+        onAutoMixTelemetry = onTelemetry
+        onAutoMixManualOverride = onManualOverride
+        this.onDeckTrackReplaced = onDeckTrackReplaced
+    }
+
     fun startEngine() {
         if (engineInitialized) {
             nativeEngine.startStream()
@@ -89,23 +105,54 @@ class DjEngineController @Inject constructor(
         telemetryJob = appScope.launch {
             while (isActive) {
                 nativeEngine.readTelemetry(telemetryBuf)
-        val recordingFrames = telemetryBuf[28].toLong()
-        val recElapsedMs = (recordingFrames * 1000L) / AudioConstants.SAMPLE_RATE
-        _session.update { state ->
-            val nextA = applyTelemetry(state.deckA, 0, telemetryBuf[26].toFloat())
-            val nextB = applyTelemetry(state.deckB, 12, telemetryBuf[27].toFloat())
-            state.copy(
-                deckA = nextA,
-                deckB = nextB,
-                mixer = state.mixer.copy(
-                    masterVuLeft = telemetryBuf[24].toFloat(),
-                    masterVuRight = telemetryBuf[25].toFloat(),
-                ),
-                recording = if (state.recording.isRecording) {
-                    state.recording.copy(elapsedMs = recElapsedMs)
-                } else state.recording,
-            )
-        }
+                val recordingFrames = telemetryBuf[28].toLong()
+                val recElapsedMs = (recordingFrames * 1000L) / AudioConstants.SAMPLE_RATE
+                val amState = telemetryBuf[29].toInt()
+                val amProgress = telemetryBuf[30].toFloat()
+                val amCrossfader = telemetryBuf[31].toFloat()
+                val amOutEqLow = telemetryBuf[32].toFloat()
+                val amInEqLow = telemetryBuf[33].toFloat()
+                val amOutFilter = telemetryBuf[34].toFloat()
+                val amInFilter = telemetryBuf[35].toFloat()
+                val amOutEchoWet = telemetryBuf[36].toFloat()
+
+                _session.update { state ->
+                    var nextA = applyTelemetry(state.deckA, 0, telemetryBuf[26].toFloat())
+                    var nextB = applyTelemetry(state.deckB, 12, telemetryBuf[27].toFloat())
+                    var nextMixer = state.mixer.copy(
+                        masterVuLeft = telemetryBuf[24].toFloat(),
+                        masterVuRight = telemetryBuf[25].toFloat(),
+                    )
+                    val plan = state.autoMix.plan
+                    if (amState == AutoMixPhase.RUNNING.engineId && plan != null) {
+                        nextMixer = nextMixer.copy(crossfader = amCrossfader)
+                        val echoOn = amOutEchoWet > 0.005f
+                        if (plan.outDeckId == DeckId.A) {
+                            nextA = nextA.copy(
+                                eqLow = amOutEqLow,
+                                filterValue = amOutFilter,
+                                fx = if (echoOn) nextA.fx.copy(type = FxType.ECHO, enabled = true, yWetDry = amOutEchoWet) else nextA.fx,
+                            )
+                            nextB = nextB.copy(eqLow = amInEqLow, filterValue = amInFilter)
+                        } else {
+                            nextB = nextB.copy(
+                                eqLow = amOutEqLow,
+                                filterValue = amOutFilter,
+                                fx = if (echoOn) nextB.fx.copy(type = FxType.ECHO, enabled = true, yWetDry = amOutEchoWet) else nextB.fx,
+                            )
+                            nextA = nextA.copy(eqLow = amInEqLow, filterValue = amInFilter)
+                        }
+                    }
+                    state.copy(
+                        deckA = nextA,
+                        deckB = nextB,
+                        mixer = nextMixer,
+                        recording = if (state.recording.isRecording) {
+                            state.recording.copy(elapsedMs = recElapsedMs)
+                        } else state.recording,
+                    )
+                }
+                onAutoMixTelemetry?.invoke(amState, amProgress)
                 delay(16L) // ~60Hz UI state updates
             }
         }
@@ -153,6 +200,8 @@ class DjEngineController @Inject constructor(
                 loadError = null,
                 isPlaying = false,
                 isSynced = false,
+                pitchSemiTones = 0f,
+                autoGainTrim = 1f,
                 stems = it.stems.copy(
                     stemsAvailable = false,
                     active = false,
@@ -161,6 +210,9 @@ class DjEngineController @Inject constructor(
             )
         }
         nativeEngine.setDeckSync(deckId.index, false)
+        nativeEngine.setPitchSemiTones(deckId.index, 0f)
+        nativeEngine.setAutoGainTrim(deckId.index, 1f)
+        onDeckTrackReplaced?.invoke(deckId)
 
         appScope.launch {
             try {
@@ -296,7 +348,28 @@ class DjEngineController @Inject constructor(
         }
     }
 
+    fun playDeck(deckId: DeckId) {
+        if (!engineInitialized) startEngine()
+        val deck = _session.value.deck(deckId)
+        if (deck.track == null || deck.isLoading) return
+        nativeEngine.play(deckId.index)
+        updateDeck(deckId) { it.copy(isPlaying = true) }
+        updateForegroundServiceState()
+    }
+
+    fun resetPitchSemiTones(deckId: DeckId) {
+        nativeEngine.setPitchSemiTones(deckId.index, 0f)
+        updateDeck(deckId) { it.copy(pitchSemiTones = 0f) }
+        postStatus("Deck ${deckId.name} pitch reset to 0st")
+    }
+
     fun pauseDeck(deckId: DeckId) {
+        val am = _session.value.autoMix
+        if ((am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) &&
+            (deckId == am.plan?.outDeckId || (am.phase == AutoMixPhase.RUNNING && deckId == am.plan?.inDeckId))
+        ) {
+            onAutoMixManualOverride?.invoke("Deck ${deckId.name} paused")
+        }
         nativeEngine.pause(deckId.index)
         updateDeck(deckId) { it.copy(isPlaying = false) }
         // Auto-handoff Master if paused deck was Master and opposite deck is playing
@@ -314,6 +387,10 @@ class DjEngineController @Inject constructor(
         val deck = _session.value.deck(deckId)
         if (deck.track == null || deck.isLoading) return
         if (deck.isPlaying) {
+            val am = _session.value.autoMix
+            if ((am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) && deckId == am.plan?.outDeckId) {
+                onAutoMixManualOverride?.invoke("CUE pressed on Deck ${deckId.name}")
+            }
             // Standard DJ CUE: tap while playing returns to cue point and pauses
             nativeEngine.setCuePreview(deckId.index, false)
             cuePreviewActive[deckId.index] = false
@@ -374,6 +451,16 @@ class DjEngineController @Inject constructor(
     }
 
     fun seekFrame(deckId: DeckId, frame: Long) {
+        val am = _session.value.autoMix
+        if ((am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) &&
+            (deckId == am.plan?.outDeckId || (am.phase == AutoMixPhase.RUNNING && deckId == am.plan?.inDeckId))
+        ) {
+            onAutoMixManualOverride?.invoke("Deck ${deckId.name} sought")
+        }
+        seekFrameInternalForAutoMix(deckId, frame)
+    }
+
+    fun seekFrameInternalForAutoMix(deckId: DeckId, frame: Long) {
         val deck = _session.value.deck(deckId)
         val clamped = frame.coerceIn(0L, (deck.totalFrames - 1L).coerceAtLeast(0L))
         nativeEngine.seekFrame(deckId.index, clamped)
@@ -504,6 +591,10 @@ class DjEngineController @Inject constructor(
     }
 
     fun setCrossfader(position: Float) {
+        val am = _session.value.autoMix
+        if (am.phase == AutoMixPhase.ARMED || am.phase == AutoMixPhase.RUNNING) {
+            onAutoMixManualOverride?.invoke("Crossfader moved")
+        }
         val xf = position.coerceIn(0f, 1f)
         nativeEngine.setCrossfader(xf)
         _session.update { it.copy(mixer = it.mixer.copy(crossfader = xf)) }
