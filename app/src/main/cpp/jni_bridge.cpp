@@ -70,6 +70,75 @@ Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeClearStems(JNIEnv*, jobject, j
     if (gEngine) gEngine->deck(deckIndex).clearStems();
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeHotSwapWindowedStems(
+    JNIEnv* env, jobject, jint deckIndex, jstring drumsPath, jstring bassPath, jstring otherPath, jstring vocalsPath, jlong windowStartFrame) {
+    if (!gEngine) return JNI_FALSE;
+    std::array<std::string, 4> paths = {
+        jstringToStd(env, drumsPath),
+        jstringToStd(env, bassPath),
+        jstringToStd(env, otherPath),
+        jstringToStd(env, vocalsPath),
+    };
+    return gEngine->deck(deckIndex).hotSwapWindowedStems(paths, static_cast<int64_t>(windowStartFrame)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeClearWindowedStemsIfInternal(JNIEnv*, jobject, jint deckIndex) {
+    if (gEngine) gEngine->deck(deckIndex).clearWindowedStemsIfInternal();
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetPitchSemiTones(JNIEnv*, jobject, jint deckIndex, jfloat semiTones) {
+    if (gEngine) gEngine->setDeckPitchSemiTones(deckIndex, semiTones);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeSetAutoGainTrim(JNIEnv*, jobject, jint deckIndex, jfloat trimLinear) {
+    if (gEngine) gEngine->setDeckAutoGainTrim(deckIndex, trimLinear);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeArmAutoMix(
+    JNIEnv*, jobject,
+    jint outDeck, jint recipe,
+    jlong outStartFrame, jlong outEndFrame, jlong inStartFrame,
+    jfloat transitionBeats, jfloat outStartRatio, jfloat outEndRatio,
+    jfloat inPitchSemiTones, jfloat inGainTrim,
+    jboolean useStemsOut, jboolean useStemsIn,
+    jboolean useOutLoopRescue, jlong outLoopStartFrame, jlong outLoopEndFrame) {
+    if (!gEngine) return;
+    mixdeck::AutoMixSpec spec;
+    spec.outDeck = outDeck == 1 ? 1 : 0;
+    spec.inDeck = 1 - spec.outDeck;
+    spec.recipe = recipe;
+    spec.outStartFrame = static_cast<int64_t>(outStartFrame);
+    spec.outEndFrame = static_cast<int64_t>(outEndFrame);
+    spec.inStartFrame = static_cast<int64_t>(inStartFrame);
+    spec.transitionBeats = transitionBeats;
+    spec.outStartRatio = outStartRatio;
+    spec.outEndRatio = outEndRatio;
+    spec.inPitchSemiTones = inPitchSemiTones;
+    spec.inGainTrim = inGainTrim;
+    spec.useStemsOut = useStemsOut == JNI_TRUE;
+    spec.useStemsIn = useStemsIn == JNI_TRUE;
+    spec.useOutLoopRescue = useOutLoopRescue == JNI_TRUE;
+    spec.outLoopStartFrame = static_cast<int64_t>(outLoopStartFrame);
+    spec.outLoopEndFrame = static_cast<int64_t>(outLoopEndFrame);
+    gEngine->armAutoMix(spec);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeUpgradeAutoMixStems(
+    JNIEnv*, jobject, jint recipe, jboolean useStemsOut, jboolean useStemsIn) {
+    return (gEngine && gEngine->upgradeAutoMixStems(recipe, useStemsOut == JNI_TRUE, useStemsIn == JNI_TRUE)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mixdeck_dj_audio_NativeAudioEngine_nativeCancelAutoMix(JNIEnv*, jobject) {
+    if (gEngine) gEngine->cancelAutoMix();
+}
+
 JNIEXPORT void JNICALL
 Java_com_mixdeck_dj_audio_NativeAudioEngine_nativePlay(JNIEnv*, jobject, jint deckIndex) {
     if (gEngine) gEngine->deck(deckIndex).play();

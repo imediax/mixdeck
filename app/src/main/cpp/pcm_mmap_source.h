@@ -51,8 +51,20 @@ struct StemMmapSet {
     // Exact order matching HTDemucs: [0 = drums, 1 = bass, 2 = other, 3 = vocals]
     std::array<std::unique_ptr<PcmMmapSource>, 4> stems;
     int64_t totalFrames = 0;
+    int64_t windowStartFrame = 0;
+    int64_t windowFrameCount = 0;
+    bool isWindowed = false;
 
     static std::unique_ptr<StemMmapSet> open(const std::array<std::string, 4>& wavPaths);
+    static std::unique_ptr<StemMmapSet> openWindowed(
+        const std::array<std::string, 4>& wavPaths,
+        int64_t windowStartFrame,
+        bool isWindowed);
+
+    bool containsFrame(int64_t globalFrame) const noexcept {
+        return globalFrame >= windowStartFrame &&
+               globalFrame < (windowStartFrame + windowFrameCount);
+    }
 
     void readMixedFrame(
         int64_t frameIndex,

@@ -1,6 +1,8 @@
 package com.mixdeck.dj.model
 
 import androidx.compose.runtime.Immutable
+import com.mixdeck.dj.automix.CamelotWheel
+import kotlin.math.roundToInt
 
 object AudioConstants {
     const val SAMPLE_RATE = 44100
@@ -214,7 +216,12 @@ data class DeckState(
     val fx: FxSlotState = FxSlotState(),
     val stems: StemMixState = StemMixState(),
     val waveform: WaveformPeaks? = null,
-)
+    val pitchSemiTones: Float = 0f,
+    val autoGainTrim: Float = 1f,
+) {
+    val effectiveCamelotKey: String?
+        get() = CamelotWheel.shiftBySemitones(track?.camelotKey, pitchSemiTones.roundToInt())
+}
 
 @Immutable
 data class MixerState(
@@ -240,6 +247,7 @@ data class DjSessionState(
     val deckB: DeckState = DeckState(DeckId.B),
     val mixer: MixerState = MixerState(),
     val recording: RecordingState = RecordingState(),
+    val autoMix: AutoMixUiState = AutoMixUiState(),
     val statusMessage: String? = null,
 ) {
     fun deck(id: DeckId): DeckState = if (id == DeckId.A) deckA else deckB

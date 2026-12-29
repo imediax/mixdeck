@@ -8,6 +8,7 @@
 
 #include <oboe/Oboe.h>
 
+#include "automix_engine.h"
 #include "deck_engine.h"
 #include "dsp_filters.h"
 #include "dsp_fx.h"
@@ -55,6 +56,13 @@ public:
     // Live FX controls
     void setFxParams(int deckIndex, int fxType, bool enabled, float xParam, float yWetDry, float beatDiv, bool targetMaster) noexcept;
 
+    // AutoMix real-time automation controls
+    void setDeckPitchSemiTones(int deckIndex, float semiTones) noexcept;
+    void setDeckAutoGainTrim(int deckIndex, float trimLinear) noexcept;
+    void armAutoMix(const AutoMixSpec& spec) noexcept;
+    bool upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept;
+    void cancelAutoMix() noexcept;
+
     // Master lock-free recording
     void startRecording() noexcept;
     void stopRecording() noexcept;
@@ -101,6 +109,8 @@ private:
     std::atomic<int64_t> recordingFrames_{0};
 
     std::atomic<float> channelVol_[2]{0.85f, 0.85f};
+    std::atomic<float> autoGainTrim_[2]{1.0f, 1.0f};
+    float smoothedAutoTrim_[2]{1.0f, 1.0f};
     std::atomic<float> eqLow_[2]{0.5f, 0.5f};
     std::atomic<float> eqMid_[2]{0.5f, 0.5f};
     std::atomic<float> eqHigh_[2]{0.5f, 0.5f};
@@ -122,6 +132,8 @@ private:
 
     std::atomic<float> masterVuLeft_{0.0f};
     std::atomic<float> masterVuRight_{0.0f};
+
+    AutoMixEngine autoMix_;
 };
 
 } // namespace mixdeck

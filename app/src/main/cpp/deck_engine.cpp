@@ -72,10 +72,15 @@ bool DeckEngine::loadTrackPcm(const std::string& pcmPath) {
     PcmMmapSource* prevPending = pendingSource_.exchange(rawPtr, std::memory_order_acq_rel);
     delete prevPending;
 
-    // Clear any previously loaded stems when loading a new track
+    // Clear any previously loaded stems & AutoMix modifiers when loading a new track
     delete pendingStems_.exchange(nullptr, std::memory_order_acq_rel);
     hasStemsLoaded_.store(false, std::memory_order_release);
     stemsActive_.store(false, std::memory_order_release);
+    hasInternalWindowStems_.store(false, std::memory_order_release);
+    internalWindowStemsActive_.store(false, std::memory_order_release);
+    pitchSemiTones_.store(0.0f, std::memory_order_release);
+    autoTempoActive_.store(false, std::memory_order_release);
+    autoTempoRatio_.store(1.0f, std::memory_order_release);
 
     totalFrames_.store(frames, std::memory_order_release);
     playheadFrame_.store(0, std::memory_order_release);
@@ -106,8 +111,32 @@ bool DeckEngine::hotSwapStems(const std::array<std::string, 4>& wavPaths) {
 
     hasStemsLoaded_.store(true, std::memory_order_release);
     stemsActive_.store(true, std::memory_order_release);
+    hasInternalWindowStems_.store(false, std::memory_order_release);
+    internalWindowStemsActive_.store(false, std::memory_order_release);
     commandQueue_.push(DeckCommand{DeckCommandType::SWAP_STEMS, 0, 0, 0, 0.0f});
     __android_log_print(ANDROID_LOG_INFO, kTag, "Deck %d queued stem hot-swap (%lld frames)", deckIndex_, static_cast<long long>(expectedFrames));
+    return true;
+}
+
+bool DeckEngine::hotSwapWindowedStems(const std::array<std::string, 4>& wavPaths, int64_t windowStartFrame) {
+    reclaimRetiredSources();
+    const int64_t expectedFrames = totalFrames_.load(std::memory_order_acquire);
+    if (expectedFrames <= 0 || windowStartFrame < 0) {
+        return false;
+    }
+    auto newSet = StemMmapSet::openWindowed(wavPaths, windowStartFrame, true);
+    if (!newSet || (windowStartFrame + newSet->windowFrameCount) > expectedFrames) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Deck %d windowed stem hot-swap rejected: bounds mismatch", deckIndex_);
+        return false;
+    }
+    StemMmapSet* rawPtr = newSet.release();
+    StemMmapSet* prevPending = pendingStems_.exchange(rawPtr, std::memory_order_acq_rel);
+    delete prevPending;
+
+    hasInternalWindowStems_.store(true, std::memory_order_release);
+    internalWindowStemsActive_.store(true, std::memory_order_release);
+    commandQueue_.push(DeckCommand{DeckCommandType::SWAP_STEMS, 0, 0, 1, 0.0f});
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Deck %d queued internal windowed stems start=%lld", deckIndex_, static_cast<long long>(windowStartFrame));
     return true;
 }
 
@@ -115,7 +144,56 @@ void DeckEngine::clearStems() {
     reclaimRetiredSources();
     hasStemsLoaded_.store(false, std::memory_order_release);
     stemsActive_.store(false, std::memory_order_release);
+    hasInternalWindowStems_.store(false, std::memory_order_release);
+    internalWindowStemsActive_.store(false, std::memory_order_release);
     commandQueue_.push(DeckCommand{DeckCommandType::CLEAR_STEMS, 0, 0, 0, 0.0f});
+}
+
+void DeckEngine::clearWindowedStemsIfInternal() {
+    reclaimRetiredSources();
+    if (!hasInternalWindowStems_.load(std::memory_order_acquire)) return;
+    hasInternalWindowStems_.store(false, std::memory_order_release);
+    // Keep internalWindowStemsActive_ true until feeder finishes 64-frame clickless fade-out
+    commandQueue_.push(DeckCommand{DeckCommandType::CLEAR_INTERNAL_STEMS, 0, 0, 0, 0.0f});
+}
+
+void DeckEngine::rtPlay() noexcept {
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::PLAY});
+}
+
+void DeckEngine::rtPause() noexcept {
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::PAUSE});
+}
+
+void DeckEngine::rtSeekToFrame(int64_t frame) noexcept {
+    const int64_t total = totalFrames_.load(std::memory_order_acquire);
+    const int64_t clamped = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, total - 1));
+    playheadFrame_.store(clamped, std::memory_order_release);
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::SEEK, clamped});
+}
+
+void DeckEngine::rtSetLoop(int64_t startFrame, int64_t endFrame) noexcept {
+    if (endFrame <= startFrame) return;
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::SET_LOOP, startFrame, endFrame, 1, 0.0f});
+}
+
+void DeckEngine::rtClearLoop() noexcept {
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::CLEAR_LOOP});
+}
+
+void DeckEngine::rtClearWindowedStemsIfInternal() noexcept {
+    if (!hasInternalWindowStems_.load(std::memory_order_acquire)) return;
+    hasInternalWindowStems_.store(false, std::memory_order_release);
+    // Keep internalWindowStemsActive_ true until feeder finishes 64-frame clickless fade-out
+    rtCommandQueue_.push(DeckCommand{DeckCommandType::CLEAR_INTERNAL_STEMS});
+}
+
+void DeckEngine::resetStemsNeutral() noexcept {
+    for (int i = 0; i < 4; ++i) {
+        stemGains_[i].store(1.0f, std::memory_order_relaxed);
+    }
+    stemMutedMask_.store(0u, std::memory_order_relaxed);
+    stemSoloMask_.store(0u, std::memory_order_relaxed);
 }
 
 void DeckEngine::play() {
@@ -164,6 +242,18 @@ void DeckEngine::setPitchRange(float percent) {
 
 void DeckEngine::setKeyLock(bool enabled) {
     keyLock_.store(enabled, std::memory_order_release);
+}
+
+void DeckEngine::setPitchSemiTones(float semiTones) {
+    pitchSemiTones_.store(std::clamp(semiTones, -6.0f, 6.0f), std::memory_order_release);
+}
+
+void DeckEngine::setAutoTempoOverride(bool active, float ratio) {
+    autoTempoRatio_.store(clampRatio(ratio), std::memory_order_release);
+    autoTempoActive_.store(active, std::memory_order_release);
+    if (active && !syncActive_.load(std::memory_order_relaxed)) {
+        effectiveRatio_.store(clampRatio(ratio), std::memory_order_release);
+    }
 }
 
 void DeckEngine::setBeatGrid(double bpm, int64_t downbeatFrame) {
@@ -253,12 +343,14 @@ void DeckEngine::requestOutputFlush() {
     }
 }
 
-void DeckEngine::applySoundTouchParams(float ratio, bool keyLock) {
-    if (keyLock != lastKeyLock_ || std::fabs(ratio - lastAppliedRatio_) > 0.0002f) {
+void DeckEngine::applySoundTouchParams(float ratio, bool keyLock, float pitchSemiTones) {
+    if (keyLock != lastKeyLock_ ||
+        std::fabs(ratio - lastAppliedRatio_) > 0.0002f ||
+        std::fabs(pitchSemiTones - lastPitchSemiTones_) > 0.001f) {
         if (keyLock) {
             soundTouch_.setRate(1.0);
-            soundTouch_.setPitch(1.0);
             soundTouch_.setTempo(ratio);
+            soundTouch_.setPitchSemiTones(static_cast<double>(pitchSemiTones));
         } else {
             soundTouch_.setTempo(1.0);
             soundTouch_.setPitch(1.0);
@@ -266,11 +358,13 @@ void DeckEngine::applySoundTouchParams(float ratio, bool keyLock) {
         }
         lastKeyLock_ = keyLock;
         lastAppliedRatio_ = ratio;
+        lastPitchSemiTones_ = pitchSemiTones;
     }
 }
 
 void DeckEngine::readSourceStereoFrame(int64_t frameIdx, float& outL, float& outR, bool useStems) noexcept {
-    if (useStems && activeStems_ != nullptr) {
+    if (useStems && activeStems_ != nullptr &&
+        (!activeStems_->isWindowed || activeStems_->containsFrame(frameIdx))) {
         float gains[4];
         for (int i = 0; i < 4; ++i) gains[i] = stemGains_[i].load(std::memory_order_relaxed);
         activeStems_->readMixedFrame(
@@ -290,7 +384,8 @@ void DeckEngine::readSourceStereoFrame(int64_t frameIdx, float& outL, float& out
 }
 
 void DeckEngine::readSourceInterpolated(double framePos, float& outL, float& outR, bool useStems) noexcept {
-    if (useStems && activeStems_ != nullptr) {
+    if (useStems && activeStems_ != nullptr &&
+        (!activeStems_->isWindowed || activeStems_->containsFrame(static_cast<int64_t>(std::floor(framePos))))) {
         float gains[4];
         for (int i = 0; i < 4; ++i) gains[i] = stemGains_[i].load(std::memory_order_relaxed);
         activeStems_->readMixedInterpolated(
@@ -312,7 +407,15 @@ void DeckEngine::readSourceInterpolated(double framePos, float& outL, float& out
 void DeckEngine::processCommands() {
     DeckCommand cmd;
     while (commandQueue_.pop(cmd)) {
-        switch (cmd.type) {
+        handleCommand(cmd);
+    }
+    while (rtCommandQueue_.pop(cmd)) {
+        handleCommand(cmd);
+    }
+}
+
+void DeckEngine::handleCommand(const DeckCommand& cmd) {
+    switch (cmd.type) {
             case DeckCommandType::SWAP_SOURCE: {
                 PcmMmapSource* next = pendingSource_.exchange(nullptr, std::memory_order_acq_rel);
                 if (next != nullptr) {
@@ -339,8 +442,12 @@ void DeckEngine::processCommands() {
                     if (old != nullptr) {
                         delete retiredStems_.exchange(old, std::memory_order_acq_rel);
                     }
-                    stemCrossfadeTargetUseStems_ = true;
-                    stemCrossfadeRemaining_ = kCrossfadeFrames;
+                    clearingInternalStems_ = false;
+                    internalFadeRemaining_ = 0;
+                    if (!next->isWindowed) {
+                        stemCrossfadeTargetUseStems_ = true;
+                        stemCrossfadeRemaining_ = kCrossfadeFrames;
+                    }
                 }
                 break;
             }
@@ -352,6 +459,24 @@ void DeckEngine::processCommands() {
                 }
                 stemCrossfadeTargetUseStems_ = false;
                 stemCrossfadeRemaining_ = 0;
+                clearingInternalStems_ = false;
+                internalFadeRemaining_ = 0;
+                break;
+            }
+            case DeckCommandType::CLEAR_INTERNAL_STEMS: {
+                if (activeStems_ != nullptr && activeStems_->isWindowed) {
+                    if (!feederPlaying_) {
+                        StemMmapSet* old = activeStems_;
+                        activeStems_ = nullptr;
+                        delete retiredStems_.exchange(old, std::memory_order_acq_rel);
+                        internalWindowStemsActive_.store(false, std::memory_order_release);
+                        clearingInternalStems_ = false;
+                        internalFadeRemaining_ = 0;
+                    } else {
+                        clearingInternalStems_ = true;
+                        internalFadeRemaining_ = kCrossfadeFrames;
+                    }
+                }
                 break;
             }
             case DeckCommandType::PLAY: {
@@ -422,7 +547,6 @@ void DeckEngine::processCommands() {
                 loopActiveAtomic_.store(false, std::memory_order_release);
                 break;
             }
-        }
     }
 }
 
@@ -456,7 +580,10 @@ void DeckEngine::feederLoop() {
 
 void DeckEngine::produceChunk(bool wasPlaying) {
     const int64_t total = activeSource_->totalFrames();
-    const bool useStemsTarget = (activeStems_ != nullptr) && stemsActive_.load(std::memory_order_acquire);
+    const bool hasUserStems = (activeStems_ != nullptr) && !activeStems_->isWindowed && stemsActive_.load(std::memory_order_acquire);
+    const bool hasWinStems = (activeStems_ != nullptr) && activeStems_->isWindowed &&
+        (internalWindowStemsActive_.load(std::memory_order_acquire) || clearingInternalStems_);
+    const bool useStemsTarget = hasUserStems || hasWinStems;
     const bool touchingScratch = scratchTouching_.load(std::memory_order_acquire);
 
     // Scratch / inertia bypasses SoundTouch for instant forward/reverse vinyl physics
@@ -497,13 +624,16 @@ void DeckEngine::produceChunk(bool wasPlaying) {
     float baseRatio;
     if (syncActive_.load(std::memory_order_acquire)) {
         baseRatio = syncRatioOverride_.load(std::memory_order_acquire) + syncMicroNudge_.load(std::memory_order_acquire);
+    } else if (autoTempoActive_.load(std::memory_order_acquire)) {
+        baseRatio = autoTempoRatio_.load(std::memory_order_acquire);
     } else {
         baseRatio = 1.0f + tempoSlider_.load(std::memory_order_acquire) * pitchRange_.load(std::memory_order_acquire);
     }
     const float ratio = clampRatio(baseRatio + pitchBendNudge_.load(std::memory_order_acquire));
     const bool keyLock = keyLock_.load(std::memory_order_acquire);
+    const float pitchSemi = pitchSemiTones_.load(std::memory_order_acquire);
     effectiveRatio_.store(ratio, std::memory_order_release);
-    applySoundTouchParams(ratio, keyLock);
+    applySoundTouchParams(ratio, keyLock, pitchSemi);
 
     // Fill raw PCM chunk (supporting seamless auto-loop wrap & stem hot-swap crossfade)
     int64_t intPos = static_cast<int64_t>(std::floor(feederPos_));
@@ -520,7 +650,29 @@ void DeckEngine::produceChunk(bool wasPlaying) {
         }
 
         float l = 0.0f, r = 0.0f;
-        if (stemCrossfadeRemaining_ > 0 && activeStems_ != nullptr) {
+        if (hasWinStems && activeStems_ != nullptr && activeStems_->containsFrame(intPos)) {
+            const int64_t winStart = activeStems_->windowStartFrame;
+            const int64_t winEnd = winStart + activeStems_->windowFrameCount;
+            float wStem = 1.0f;
+            if (intPos - winStart < kCrossfadeFrames) {
+                wStem = static_cast<float>(intPos - winStart) / static_cast<float>(kCrossfadeFrames);
+            } else if (winEnd - intPos <= kCrossfadeFrames) {
+                wStem = static_cast<float>(winEnd - intPos) / static_cast<float>(kCrossfadeFrames);
+            }
+            if (clearingInternalStems_) {
+                wStem *= static_cast<float>(std::max(0, internalFadeRemaining_)) / static_cast<float>(kCrossfadeFrames);
+                if (internalFadeRemaining_ > 0) --internalFadeRemaining_;
+            }
+            if (wStem < 0.999f) {
+                float fullL = 0.0f, fullR = 0.0f, stemL = 0.0f, stemR = 0.0f;
+                readSourceStereoFrame(intPos, fullL, fullR, false);
+                readSourceStereoFrame(intPos, stemL, stemR, true);
+                l = fullL * (1.0f - wStem) + stemL * wStem;
+                r = fullR * (1.0f - wStem) + stemR * wStem;
+            } else {
+                readSourceStereoFrame(intPos, l, r, true);
+            }
+        } else if (stemCrossfadeRemaining_ > 0 && hasUserStems) {
             float fullL = 0.0f, fullR = 0.0f, stemL = 0.0f, stemR = 0.0f;
             readSourceStereoFrame(intPos, fullL, fullR, false);
             readSourceStereoFrame(intPos, stemL, stemR, true);
@@ -530,7 +682,7 @@ void DeckEngine::produceChunk(bool wasPlaying) {
             r = fullR * (1.0f - wStem) + stemR * wStem;
             --stemCrossfadeRemaining_;
         } else {
-            readSourceStereoFrame(intPos, l, r, useStemsTarget);
+            readSourceStereoFrame(intPos, l, r, hasUserStems);
         }
 
         // Loop seam micro-crossfade near end of loop
@@ -557,6 +709,18 @@ void DeckEngine::produceChunk(bool wasPlaying) {
         rawBuffer_[i * 2 + 1] = r;
         ++intPos;
         ++producedRaw;
+    }
+
+    if (clearingInternalStems_ &&
+        (internalFadeRemaining_ <= 0 || (activeStems_ != nullptr && !activeStems_->containsFrame(intPos)))) {
+        StemMmapSet* old = activeStems_;
+        activeStems_ = nullptr;
+        if (old != nullptr) {
+            delete retiredStems_.exchange(old, std::memory_order_acq_rel);
+        }
+        internalWindowStemsActive_.store(false, std::memory_order_release);
+        clearingInternalStems_ = false;
+        internalFadeRemaining_ = 0;
     }
 
     feederPos_ = static_cast<double>(intPos);
@@ -623,7 +787,9 @@ DeckTelemetrySnapshot DeckEngine::snapshotTelemetry() const noexcept {
     } else {
         float currentRatio = syncActive_.load(std::memory_order_relaxed)
             ? (syncRatioOverride_.load(std::memory_order_relaxed) + syncMicroNudge_.load(std::memory_order_relaxed))
-            : (1.0f + tempoSlider_.load(std::memory_order_relaxed) * pitchRange_.load(std::memory_order_relaxed));
+            : (autoTempoActive_.load(std::memory_order_relaxed)
+                ? autoTempoRatio_.load(std::memory_order_relaxed)
+                : (1.0f + tempoSlider_.load(std::memory_order_relaxed) * pitchRange_.load(std::memory_order_relaxed)));
         snap.effectiveRatio = clampRatio(currentRatio + pitchBendNudge_.load(std::memory_order_relaxed));
     }
 

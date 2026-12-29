@@ -165,6 +165,13 @@ void PcmMmapSource::readInterpolated(double framePos, float& outL, float& outR) 
 }
 
 std::unique_ptr<StemMmapSet> StemMmapSet::open(const std::array<std::string, 4>& wavPaths) {
+    return openWindowed(wavPaths, 0, false);
+}
+
+std::unique_ptr<StemMmapSet> StemMmapSet::openWindowed(
+    const std::array<std::string, 4>& wavPaths,
+    int64_t windowStart,
+    bool windowed) {
     auto set = std::make_unique<StemMmapSet>();
     int64_t expectedFrames = -1;
     for (size_t i = 0; i < 4; ++i) {
@@ -185,6 +192,9 @@ std::unique_ptr<StemMmapSet> StemMmapSet::open(const std::array<std::string, 4>&
         set->stems[i] = std::move(src);
     }
     set->totalFrames = expectedFrames;
+    set->windowStartFrame = windowStart;
+    set->windowFrameCount = expectedFrames;
+    set->isWindowed = windowed;
     return set;
 }
 
@@ -195,6 +205,12 @@ void StemMmapSet::readMixedFrame(
     uint32_t soloMask,
     float& outL,
     float& outR) const noexcept {
+    const int64_t localIndex = frameIndex - windowStartFrame;
+    if (localIndex < 0 || localIndex >= windowFrameCount) {
+        outL = 0.0f;
+        outR = 0.0f;
+        return;
+    }
     float sumL = 0.0f;
     float sumR = 0.0f;
     const bool anySolo = (soloMask & 0xFu) != 0u;
@@ -204,7 +220,7 @@ void StemMmapSet::readMixedFrame(
         if (!audible || gains[i] <= 0.0f) continue;
         float sl = 0.0f;
         float sr = 0.0f;
-        stems[i]->readFrame(frameIndex, sl, sr);
+        stems[i]->readFrame(localIndex, sl, sr);
         sumL += sl * gains[i];
         sumR += sr * gains[i];
     }
@@ -219,6 +235,12 @@ void StemMmapSet::readMixedInterpolated(
     uint32_t soloMask,
     float& outL,
     float& outR) const noexcept {
+    const double localPos = framePos - static_cast<double>(windowStartFrame);
+    if (localPos < 0.0 || localPos >= static_cast<double>(windowFrameCount)) {
+        outL = 0.0f;
+        outR = 0.0f;
+        return;
+    }
     float sumL = 0.0f;
     float sumR = 0.0f;
     const bool anySolo = (soloMask & 0xFu) != 0u;
@@ -228,7 +250,7 @@ void StemMmapSet::readMixedInterpolated(
         if (!audible || gains[i] <= 0.0f) continue;
         float sl = 0.0f;
         float sr = 0.0f;
-        stems[i]->readInterpolated(framePos, sl, sr);
+        stems[i]->readInterpolated(localPos, sl, sr);
         sumL += sl * gains[i];
         sumR += sr * gains[i];
     }

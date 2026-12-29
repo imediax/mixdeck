@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mixdeck.dj.audio.TempoSyncMath
 import com.mixdeck.dj.model.AudioConstants
+import com.mixdeck.dj.model.AutoMixPlan
 import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DeckState
 import com.mixdeck.dj.model.WaveformPeaks
@@ -52,6 +53,8 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Vertically stacked parallel frequency-colored waveforms framed by slim 14dp
@@ -67,9 +70,35 @@ fun ParallelWaveformStack(
     onToggleSync: (DeckId) -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    autoMixPlan: AutoMixPlan? = null,
+    onResetPitchSemiTones: (DeckId) -> Unit = {},
 ) {
     var zoomSeconds by remember { mutableFloatStateOf(4.5f) } // visible time window in seconds
     val textMeasurer = rememberTextMeasurer()
+
+    val deckAZoneStart = when {
+        autoMixPlan == null -> -1L
+        autoMixPlan.outDeckId == DeckId.A -> autoMixPlan.outStartFrame
+        else -> autoMixPlan.inStartFrame
+    }
+    val deckAZoneEnd = when {
+        autoMixPlan == null -> -1L
+        autoMixPlan.outDeckId == DeckId.A -> autoMixPlan.outEndFrame
+        else -> autoMixPlan.inStartFrame + ((60.0 / (deckA.beatGrid?.bpm?.takeIf { it > 20.0 } ?: autoMixPlan.targetEndBpm)) * AudioConstants.SAMPLE_RATE * 4.0 * autoMixPlan.transitionBars).roundToLong()
+    }
+    val deckAIsOutZone = autoMixPlan?.outDeckId == DeckId.A
+
+    val deckBZoneStart = when {
+        autoMixPlan == null -> -1L
+        autoMixPlan.outDeckId == DeckId.B -> autoMixPlan.outStartFrame
+        else -> autoMixPlan.inStartFrame
+    }
+    val deckBZoneEnd = when {
+        autoMixPlan == null -> -1L
+        autoMixPlan.outDeckId == DeckId.B -> autoMixPlan.outEndFrame
+        else -> autoMixPlan.inStartFrame + ((60.0 / (deckB.beatGrid?.bpm?.takeIf { it > 20.0 } ?: autoMixPlan.targetEndBpm)) * AudioConstants.SAMPLE_RATE * 4.0 * autoMixPlan.transitionBars).roundToLong()
+    }
+    val deckBIsOutZone = autoMixPlan?.outDeckId == DeckId.B
 
     // Normalize horizontal scale to Deck A/Master effective BPM so beat markers visually align
     val refBpm = when {
@@ -90,6 +119,9 @@ fun ParallelWaveformStack(
         OverviewSeekStrip(
             deck = deckA,
             accent = MixDeckColors.DeckA,
+            mixZoneStart = deckAZoneStart,
+            mixZoneEnd = deckAZoneEnd,
+            isOutZone = deckAIsOutZone,
             onSeek = { onSeek(DeckId.A, it) },
             modifier = Modifier.fillMaxWidth().height(14.dp),
         )
@@ -101,6 +133,7 @@ fun ParallelWaveformStack(
             dimAccent = MixDeckColors.DeckADim,
             onMaster = { onToggleMaster(DeckId.A) },
             onSync = { onToggleSync(DeckId.A) },
+            onResetPitchSemiTones = { onResetPitchSemiTones(DeckId.A) },
         )
 
         // Stacked Zoomed Waveforms with pinch-to-zoom
@@ -131,6 +164,9 @@ fun ParallelWaveformStack(
                     refBpm = refBpm,
                     zoomSeconds = zoomSeconds,
                     textMeasurer = textMeasurer,
+                    mixZoneStart = deckAZoneStart,
+                    mixZoneEnd = deckAZoneEnd,
+                    isOutZone = deckAIsOutZone,
                     onScrubFrames = { delta -> onSeek(DeckId.A, deckA.playheadFrame + delta) },
                     modifier = Modifier.fillMaxWidth().weight(1f),
                 )
@@ -141,6 +177,9 @@ fun ParallelWaveformStack(
                     refBpm = refBpm,
                     zoomSeconds = zoomSeconds,
                     textMeasurer = textMeasurer,
+                    mixZoneStart = deckBZoneStart,
+                    mixZoneEnd = deckBZoneEnd,
+                    isOutZone = deckBIsOutZone,
                     onScrubFrames = { delta -> onSeek(DeckId.B, deckB.playheadFrame + delta) },
                     modifier = Modifier.fillMaxWidth().weight(1f),
                 )
@@ -162,12 +201,16 @@ fun ParallelWaveformStack(
             dimAccent = MixDeckColors.DeckBDim,
             onMaster = { onToggleMaster(DeckId.B) },
             onSync = { onToggleSync(DeckId.B) },
+            onResetPitchSemiTones = { onResetPitchSemiTones(DeckId.B) },
         )
 
         // Slim Deck B Full-Track Overview Bar
         OverviewSeekStrip(
             deck = deckB,
             accent = MixDeckColors.DeckB,
+            mixZoneStart = deckBZoneStart,
+            mixZoneEnd = deckBZoneEnd,
+            isOutZone = deckBIsOutZone,
             onSeek = { onSeek(DeckId.B, it) },
             modifier = Modifier.fillMaxWidth().height(14.dp),
         )
@@ -181,6 +224,7 @@ private fun DeckWaveHeader(
     dimAccent: Color,
     onMaster: () -> Unit,
     onSync: () -> Unit,
+    onResetPitchSemiTones: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -214,13 +258,29 @@ private fun DeckWaveHeader(
         if (deck.isAnalyzing) {
             Text("SCAN…", color = MixDeckColors.AmberWarn, fontSize = 9.sp, fontWeight = FontWeight.Bold)
         }
-        deck.track?.camelotKey?.let { key ->
+        deck.effectiveCamelotKey?.let { key ->
             Text(
                 text = key,
                 color = MixDeckColors.SyncGreen,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
+            )
+        }
+        if (abs(deck.pitchSemiTones) >= 0.5f) {
+            val st = deck.pitchSemiTones.roundToInt()
+            val sign = if (st > 0) "+" else ""
+            Text(
+                text = "$sign${st}st",
+                color = Color.Black,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(MixDeckColors.AmberWarn)
+                    .pointerInput(deck.id) { detectTapGestures { onResetPitchSemiTones() } }
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
             )
         }
         Text(
@@ -268,6 +328,9 @@ private fun DeckWaveHeader(
 private fun OverviewSeekStrip(
     deck: DeckState,
     accent: Color,
+    mixZoneStart: Long,
+    mixZoneEnd: Long,
+    isOutZone: Boolean,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -326,6 +389,18 @@ private fun OverviewSeekStrip(
                 x += step
             }
         }
+        // AutoMix planned transition zone overlay
+        if (total > 0L && mixZoneStart >= 0L && mixZoneEnd > mixZoneStart) {
+            val zx1 = (mixZoneStart.toFloat() / total.toFloat()).coerceIn(0f, 1f) * size.width
+            val zx2 = (mixZoneEnd.toFloat() / total.toFloat()).coerceIn(0f, 1f) * size.width
+            if (zx2 > zx1) {
+                val fillCol = if (isOutZone) Color(0x38FFAB00) else Color(0x3800E676)
+                val edgeCol = if (isOutZone) Color(0xDDFFAB00) else Color(0xDD00E676)
+                drawRect(fillCol, Offset(zx1, 0f), Size(zx2 - zx1, size.height))
+                drawLine(edgeCol, Offset(zx1, 0f), Offset(zx1, size.height), strokeWidth = 2f)
+                drawLine(edgeCol, Offset(zx2, 0f), Offset(zx2, size.height), strokeWidth = 2f)
+            }
+        }
         // Hot cue ticks
         if (total > 0L) {
             for (cue in deck.hotCues) {
@@ -349,6 +424,9 @@ private fun ZoomedDeckWaveform(
     refBpm: Double,
     zoomSeconds: Float,
     textMeasurer: TextMeasurer,
+    mixZoneStart: Long,
+    mixZoneEnd: Long,
+    isOutZone: Boolean,
     onScrubFrames: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -386,6 +464,23 @@ private fun ZoomedDeckWaveform(
         val startFrame = centerFrame - halfWindow
         val endFrame = centerFrame + halfWindow
         val pxPerFrame = w / visibleFrames.toFloat()
+
+        // AutoMix planned transition zone overlay
+        if (mixZoneStart >= 0L && mixZoneEnd > mixZoneStart) {
+            val zx1 = ((mixZoneStart - startFrame) * pxPerFrame).coerceIn(0f, w)
+            val zx2 = ((mixZoneEnd - startFrame) * pxPerFrame).coerceIn(0f, w)
+            if (zx2 > zx1) {
+                val fillCol = if (isOutZone) Color(0x2EFFAB00) else Color(0x2E00E676)
+                val edgeCol = if (isOutZone) Color(0xCCFFAB00) else Color(0xCC00E676)
+                drawRect(fillCol, Offset(zx1, 0f), Size(zx2 - zx1, h))
+                if (mixZoneStart in startFrame..endFrame) {
+                    drawLine(edgeCol, Offset(zx1, 0f), Offset(zx1, h), strokeWidth = 2f)
+                }
+                if (mixZoneEnd in startFrame..endFrame) {
+                    drawLine(edgeCol, Offset(zx2, 0f), Offset(zx2, h), strokeWidth = 2f)
+                }
+            }
+        }
 
         // Active Loop Shaded Region
         if (deck.loop.active && deck.loop.endFrame > deck.loop.startFrame) {

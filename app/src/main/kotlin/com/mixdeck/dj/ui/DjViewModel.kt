@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.mixdeck.dj.analysis.TrackAnalysisCoordinator
 import com.mixdeck.dj.audio.DjEngineController
 import com.mixdeck.dj.audio.MixRecorderController
+import com.mixdeck.dj.automix.AutoMixController
 import com.mixdeck.dj.data.TrackRepository
 import com.mixdeck.dj.model.BrowserFolderItem
 import com.mixdeck.dj.model.CrossfaderCurve
@@ -52,6 +53,7 @@ class DjViewModel @Inject constructor(
     private val recorder: MixRecorderController,
     private val stemSeparator: OnnxStemSeparator,
     private val stemModelManager: StemModelManager,
+    private val autoMixController: AutoMixController,
 ) : ViewModel() {
 
     val session: StateFlow<DjSessionState> = engine.session
@@ -224,4 +226,21 @@ class DjViewModel @Inject constructor(
     }
 
     fun clearStatusMessage() = engine.postStatus(null)
+
+    fun onAutoMixOpenClick() = autoMixController.openAndPlan()
+    fun onAutoMixNowClick() {
+        if (!autoMixController.runMixNow()) {
+            _showStemModelSheet.value = true
+        }
+    }
+    fun onAutoMixArmClick() = autoMixController.armAutoMix()
+    fun onAutoMixCycleStyle() = autoMixController.cycleStylePreference()
+    fun onAutoMixToggleStems() {
+        if (!autoMixController.toggleStemsEnabled()) {
+            _showStemModelSheet.value = true
+        }
+    }
+    fun onAutoMixNudgeOutBars(deltaBars: Int) = autoMixController.nudgeMixOutBars(deltaBars)
+    fun onAutoMixCancelOrDismiss() = autoMixController.dismissBar()
+    fun resetDeckPitchSemiTones(deckId: DeckId) = engine.resetPitchSemiTones(deckId)
 }

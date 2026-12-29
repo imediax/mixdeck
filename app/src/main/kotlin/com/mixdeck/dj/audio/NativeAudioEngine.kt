@@ -19,6 +19,41 @@ class NativeAudioEngine @Inject constructor() {
     fun hotSwapStems(deckIndex: Int, drumsPath: String, bassPath: String, otherPath: String, vocalsPath: String): Boolean =
         nativeHotSwapStems(deckIndex, drumsPath, bassPath, otherPath, vocalsPath)
     fun clearStems(deckIndex: Int) = nativeClearStems(deckIndex)
+    fun hotSwapWindowedStems(
+        deckIndex: Int,
+        drumsPath: String,
+        bassPath: String,
+        otherPath: String,
+        vocalsPath: String,
+        windowStartFrame: Long,
+    ): Boolean = nativeHotSwapWindowedStems(deckIndex, drumsPath, bassPath, otherPath, vocalsPath, windowStartFrame)
+    fun clearWindowedStemsIfInternal(deckIndex: Int) = nativeClearWindowedStemsIfInternal(deckIndex)
+    fun setPitchSemiTones(deckIndex: Int, semiTones: Float) = nativeSetPitchSemiTones(deckIndex, semiTones)
+    fun setAutoGainTrim(deckIndex: Int, trimLinear: Float) = nativeSetAutoGainTrim(deckIndex, trimLinear)
+    fun armAutoMix(
+        outDeck: Int,
+        recipe: Int,
+        outStartFrame: Long,
+        outEndFrame: Long,
+        inStartFrame: Long,
+        transitionBeats: Float,
+        outStartRatio: Float,
+        outEndRatio: Float,
+        inPitchSemiTones: Float,
+        inGainTrim: Float,
+        useStemsOut: Boolean,
+        useStemsIn: Boolean,
+        useOutLoopRescue: Boolean,
+        outLoopStartFrame: Long,
+        outLoopEndFrame: Long,
+    ) = nativeArmAutoMix(
+        outDeck, recipe, outStartFrame, outEndFrame, inStartFrame,
+        transitionBeats, outStartRatio, outEndRatio, inPitchSemiTones, inGainTrim,
+        useStemsOut, useStemsIn, useOutLoopRescue, outLoopStartFrame, outLoopEndFrame,
+    )
+    fun upgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean): Boolean =
+        nativeUpgradeAutoMixStems(recipe, useStemsOut, useStemsIn)
+    fun cancelAutoMix() = nativeCancelAutoMix()
 
     fun play(deckIndex: Int) = nativePlay(deckIndex)
     fun pause(deckIndex: Int) = nativePause(deckIndex)
@@ -71,6 +106,36 @@ class NativeAudioEngine @Inject constructor() {
     private external fun nativeLoadTrackPcm(deckIndex: Int, pcmPath: String): Boolean
     private external fun nativeHotSwapStems(deckIndex: Int, drumsPath: String, bassPath: String, otherPath: String, vocalsPath: String): Boolean
     private external fun nativeClearStems(deckIndex: Int)
+    private external fun nativeHotSwapWindowedStems(
+        deckIndex: Int,
+        drumsPath: String,
+        bassPath: String,
+        otherPath: String,
+        vocalsPath: String,
+        windowStartFrame: Long,
+    ): Boolean
+    private external fun nativeClearWindowedStemsIfInternal(deckIndex: Int)
+    private external fun nativeSetPitchSemiTones(deckIndex: Int, semiTones: Float)
+    private external fun nativeSetAutoGainTrim(deckIndex: Int, trimLinear: Float)
+    private external fun nativeArmAutoMix(
+        outDeck: Int,
+        recipe: Int,
+        outStartFrame: Long,
+        outEndFrame: Long,
+        inStartFrame: Long,
+        transitionBeats: Float,
+        outStartRatio: Float,
+        outEndRatio: Float,
+        inPitchSemiTones: Float,
+        inGainTrim: Float,
+        useStemsOut: Boolean,
+        useStemsIn: Boolean,
+        useOutLoopRescue: Boolean,
+        outLoopStartFrame: Long,
+        outLoopEndFrame: Long,
+    )
+    private external fun nativeUpgradeAutoMixStems(recipe: Int, useStemsOut: Boolean, useStemsIn: Boolean): Boolean
+    private external fun nativeCancelAutoMix()
     private external fun nativePlay(deckIndex: Int)
     private external fun nativePause(deckIndex: Int)
     private external fun nativePlayBoth()
@@ -106,6 +171,6 @@ class NativeAudioEngine @Inject constructor() {
     private external fun nativeReadTelemetry(outArray: DoubleArray)
 
     companion object {
-        const val TELEMETRY_SIZE = 29
+        const val TELEMETRY_SIZE = 37
     }
 }

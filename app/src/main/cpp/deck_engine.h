@@ -26,6 +26,7 @@ enum class DeckCommandType : int32_t {
     SWAP_SOURCE = 6,
     SWAP_STEMS = 7,
     CLEAR_STEMS = 8,
+    CLEAR_INTERNAL_STEMS = 9,
 };
 
 struct DeckCommand {
@@ -72,7 +73,9 @@ public:
     // Non-realtime control calls (safe from JNI / Kotlin control threads)
     bool loadTrackPcm(const std::string& pcmPath);
     bool hotSwapStems(const std::array<std::string, 4>& wavPaths);
+    bool hotSwapWindowedStems(const std::array<std::string, 4>& wavPaths, int64_t windowStartFrame);
     void clearStems();
+    void clearWindowedStemsIfInternal();
 
     void play();
     void pause();
@@ -83,7 +86,20 @@ public:
     void setTempoSlider(float sliderNormalized); // -1..+1
     void setPitchRange(float percent);           // 0.08, 0.16, 0.50
     void setKeyLock(bool enabled);
+    void setPitchSemiTones(float semiTones);
+    void setAutoTempoOverride(bool active, float ratio);
     void setBeatGrid(double bpm, int64_t downbeatFrame);
+
+    // STRICT REAL-TIME SPSC helpers (sole producer: AudioEngine::onAudioReady)
+    void rtPlay() noexcept;
+    void rtPause() noexcept;
+    void rtSeekToFrame(int64_t frame) noexcept;
+    void rtSetLoop(int64_t startFrame, int64_t endFrame) noexcept;
+    void rtClearLoop() noexcept;
+    void rtClearWindowedStemsIfInternal() noexcept;
+    bool hasUserFullStems() const noexcept { return hasStemsLoaded_.load(std::memory_order_acquire); }
+    bool keyLockEnabled() const noexcept { return keyLock_.load(std::memory_order_acquire); }
+    void resetStemsNeutral() noexcept;
 
     void setSyncParams(bool synced, float externalTargetRatio);
     void setPitchBendNudge(float nudgeRatio);
@@ -131,9 +147,10 @@ private:
 
     void feederLoop();
     void processCommands();
+    void handleCommand(const DeckCommand& cmd);
     void reclaimRetiredSources();
     void requestOutputFlush();
-    void applySoundTouchParams(float ratio, bool keyLock);
+    void applySoundTouchParams(float ratio, bool keyLock, float pitchSemiTones);
     void readSourceStereoFrame(int64_t frameIdx, float& outL, float& outR, bool useStems) noexcept;
     void readSourceInterpolated(double framePos, float& outL, float& outR, bool useStems) noexcept;
     void produceChunk(bool wasPlaying);
@@ -147,8 +164,9 @@ private:
     SpscRingBuffer<float, kRingFloats> audioRing_;
     std::atomic<bool> flushPending_{false};
 
-    // Command queue (producer: JNI threads, consumer: feeder thread)
+    // Dedicated SPSC command queues: JNI/Kotlin thread vs RT Oboe callback
     SpscRingBuffer<DeckCommand, 128> commandQueue_;
+    SpscRingBuffer<DeckCommand, 32> rtCommandQueue_;
 
     // Pending/active/retired mmap handoff slots (non-RT reclamation on JNI thread)
     std::atomic<PcmMmapSource*> pendingSource_{nullptr};
@@ -162,6 +180,8 @@ private:
     // Crossfade transition state (feeder thread only)
     int stemCrossfadeRemaining_ = 0;
     bool stemCrossfadeTargetUseStems_ = false;
+    bool clearingInternalStems_ = false;
+    int internalFadeRemaining_ = 0;
     int seekCrossfadeRemaining_ = 0;
     float seekFadeOutL_ = 0.0f;
     float seekFadeOutR_ = 0.0f;
@@ -170,6 +190,7 @@ private:
     soundtouch::SoundTouch soundTouch_;
     bool lastKeyLock_ = true;
     float lastAppliedRatio_ = 1.0f;
+    float lastPitchSemiTones_ = 0.0f;
 
     // Pre-allocated feeder scratch buffers
     float rawBuffer_[kFeedChunkFrames * kChannels]{};
@@ -195,6 +216,9 @@ private:
     std::atomic<float> tempoSlider_{0.0f};
     std::atomic<float> pitchRange_{0.08f};
     std::atomic<bool> keyLock_{true};
+    std::atomic<float> pitchSemiTones_{0.0f};
+    std::atomic<bool> autoTempoActive_{false};
+    std::atomic<float> autoTempoRatio_{1.0f};
     std::atomic<double> baseBpm_{0.0};
     std::atomic<int64_t> downbeatFrame_{0};
 
@@ -212,6 +236,8 @@ private:
     std::atomic<uint32_t> stemSoloMask_{0};
     std::atomic<bool> stemsActive_{false};
     std::atomic<bool> hasStemsLoaded_{false};
+    std::atomic<bool> hasInternalWindowStems_{false};
+    std::atomic<bool> internalWindowStemsActive_{false};
 
     std::atomic<bool> loopActiveAtomic_{false};
     std::atomic<int64_t> loopStartAtomic_{0};

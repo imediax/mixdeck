@@ -64,6 +64,8 @@ import com.mixdeck.dj.model.DeckId
 import com.mixdeck.dj.model.DeckState
 import com.mixdeck.dj.model.DjSessionState
 import com.mixdeck.dj.model.SyncMode
+import com.mixdeck.dj.ui.automix.AutoMixBar
+import com.mixdeck.dj.ui.automix.AutoMixTriggerPill
 import com.mixdeck.dj.ui.browser.FolderBrowserSheet
 import com.mixdeck.dj.ui.deck.BeatGridEditDrawer
 import com.mixdeck.dj.ui.deck.JogWheel
@@ -194,6 +196,8 @@ private fun PortraitLayout(
             onToggleMaster = viewModel::setMasterDeck,
             onToggleSync = viewModel::toggleSync,
             compact = false,
+            autoMixPlan = session.autoMix.plan.takeIf { session.autoMix.visible },
+            onResetPitchSemiTones = viewModel::resetDeckPitchSemiTones,
         )
 
         // Side-by-side Tactile Jog Wheels + Pitch + Transport + Centered Play Both Pill
@@ -222,16 +226,29 @@ private fun PortraitLayout(
             )
         }
 
-        // Dual-Deck Play/Pause Both Strip
+        // Dual-Deck Play/Pause Both + AutoMix Trigger Strip
         PlayBothStrip(
-            deckA = session.deckA,
-            deckB = session.deckB,
+            session = session,
             onTogglePlayBoth = viewModel::togglePlayBoth,
+            onAutoMixClick = viewModel::onAutoMixOpenClick,
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MixDeckColors.Background)
                 .padding(bottom = 5.dp),
         )
+
+        if (session.autoMix.visible) {
+            AutoMixBar(
+                state = session.autoMix,
+                onMixNow = viewModel::onAutoMixNowClick,
+                onArm = viewModel::onAutoMixArmClick,
+                onCycleStyle = viewModel::onAutoMixCycleStyle,
+                onToggleStems = viewModel::onAutoMixToggleStems,
+                onNudgeOutBars = viewModel::onAutoMixNudgeOutBars,
+                onCancel = viewModel::onAutoMixCancelOrDismiss,
+                compact = false,
+            )
+        }
 
         // Mode Tabs
         Row(
@@ -375,7 +392,22 @@ private fun LandscapeLayout(
             onToggleMaster = viewModel::setMasterDeck,
             onToggleSync = viewModel::toggleSync,
             compact = true,
+            autoMixPlan = session.autoMix.plan.takeIf { session.autoMix.visible },
+            onResetPitchSemiTones = viewModel::resetDeckPitchSemiTones,
         )
+
+        if (session.autoMix.visible) {
+            AutoMixBar(
+                state = session.autoMix,
+                onMixNow = viewModel::onAutoMixNowClick,
+                onArm = viewModel::onAutoMixArmClick,
+                onCycleStyle = viewModel::onAutoMixCycleStyle,
+                onToggleStems = viewModel::onAutoMixToggleStems,
+                onNudgeOutBars = viewModel::onAutoMixNudgeOutBars,
+                onCancel = viewModel::onAutoMixCancelOrDismiss,
+                compact = true,
+            )
+        }
 
         Row(modifier = Modifier.fillMaxSize().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             LandscapeDeckColumn(
@@ -396,12 +428,23 @@ private fun LandscapeLayout(
                 onFilterChange = viewModel::setFilter,
                 onVolumeChange = viewModel::setChannelVolume,
                 topSlot = {
-                    PlayBothButton(
-                        deckA = session.deckA,
-                        deckB = session.deckB,
-                        onClick = viewModel::togglePlayBoth,
-                        compact = true,
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PlayBothButton(
+                            deckA = session.deckA,
+                            deckB = session.deckB,
+                            onClick = viewModel::togglePlayBoth,
+                            compact = true,
+                        )
+                        AutoMixTriggerPill(
+                            autoMix = session.autoMix,
+                            enabled = session.deckA.track != null && session.deckB.track != null,
+                            onClick = viewModel::onAutoMixOpenClick,
+                            compact = true,
+                        )
+                    }
                 },
                 crossfaderSlot = {
                     CrossfaderBar(
@@ -801,16 +844,26 @@ private fun TopAppHeader(
 
 @Composable
 private fun PlayBothStrip(
-    deckA: DeckState,
-    deckB: DeckState,
+    session: DjSessionState,
     onTogglePlayBoth: () -> Unit,
+    onAutoMixClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         PlayBothButton(
-            deckA = deckA,
-            deckB = deckB,
+            deckA = session.deckA,
+            deckB = session.deckB,
             onClick = onTogglePlayBoth,
+            compact = false,
+        )
+        AutoMixTriggerPill(
+            autoMix = session.autoMix,
+            enabled = session.deckA.track != null && session.deckB.track != null,
+            onClick = onAutoMixClick,
             compact = false,
         )
     }

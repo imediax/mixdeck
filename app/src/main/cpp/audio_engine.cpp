@@ -175,6 +175,53 @@ void AudioEngine::setFxParams(int deckIndex, int fxType, bool enabled, float xPa
     fxTargetMaster_[deckIndex].store(targetMaster, std::memory_order_relaxed);
 }
 
+void AudioEngine::setDeckPitchSemiTones(int deckIndex, float semiTones) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    deck(deckIndex).setPitchSemiTones(semiTones);
+}
+
+void AudioEngine::setDeckAutoGainTrim(int deckIndex, float trimLinear) noexcept {
+    if (deckIndex < 0 || deckIndex > 1) return;
+    autoGainTrim_[deckIndex].store(std::clamp(trimLinear, 0.25f, 2.0f), std::memory_order_relaxed);
+}
+
+void AudioEngine::armAutoMix(const AutoMixSpec& spec) noexcept {
+    autoMix_.arm(spec);
+}
+
+bool AudioEngine::upgradeAutoMixStems(int32_t recipe, bool useStemsOut, bool useStemsIn) noexcept {
+    return autoMix_.upgradeStems(recipe, useStemsOut, useStemsIn);
+}
+
+void AudioEngine::cancelAutoMix() noexcept {
+    const int32_t prevState = autoMix_.state();
+    const int outIdx = autoMix_.activeOutDeck();
+    const int inIdx = 1 - outIdx;
+    const int32_t recipe = autoMix_.activeRecipe();
+    const bool hadLoopRescue = autoMix_.activeUseOutLoopRescue();
+    autoMix_.cancel();
+    deckA_.setAutoTempoOverride(false, 1.0f);
+    deckB_.setAutoTempoOverride(false, 1.0f);
+    setDeckSyncEnabled(0, false);
+    setDeckSyncEnabled(1, false);
+    if (prevState == static_cast<int32_t>(AutoMixEngineState::ARMED) ||
+        prevState == static_cast<int32_t>(AutoMixEngineState::RUNNING)) {
+        if (hadLoopRescue) {
+            deck(outIdx).clearLoop();
+        }
+        deck(outIdx).clearWindowedStemsIfInternal();
+        deck(inIdx).clearWindowedStemsIfInternal();
+        if (recipe == static_cast<int32_t>(AutoMixRecipeId::ECHO_OUT) ||
+            recipe == static_cast<int32_t>(AutoMixRecipeId::STEM_DRUM_BRIDGE)) {
+            fxEnabled_[outIdx].store(false, std::memory_order_relaxed);
+            fxY_[outIdx].store(0.0f, std::memory_order_relaxed);
+        }
+        if (prevState == static_cast<int32_t>(AutoMixEngineState::ARMED)) {
+            deck(inIdx).setPitchSemiTones(0.0f);
+        }
+    }
+}
+
 void AudioEngine::startRecording() noexcept {
     recordingFrames_.store(0, std::memory_order_relaxed);
     recordingActive_.store(true, std::memory_order_release);
@@ -258,13 +305,143 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     int32_t numFrames) {
     auto* out = static_cast<float*>(audioData);
 
+    // Step real-time AutoMix automation state machine (zero-alloc, zero-lock)
+    const AutoMixStepResult amStep = autoMix_.step(
+        numFrames,
+        static_cast<double>(kCanonicalSampleRate),
+        deckA_.isPlaying(),
+        deckA_.playheadFrame(),
+        static_cast<double>(deckA_.effectiveBpm()),
+        deckB_.isPlaying(),
+        deckB_.playheadFrame(),
+        static_cast<double>(deckB_.effectiveBpm())
+    );
+
+    if (amStep.justStarted) {
+        const AutoMixSpec& s = amStep.activeSpec;
+        DeckEngine& outD = deck(s.outDeck);
+        DeckEngine& inD = deck(s.inDeck);
+        if (s.recipe != static_cast<int32_t>(AutoMixRecipeId::ECHO_OUT)) {
+            inD.rtSeekToFrame(s.inStartFrame);
+            inD.rtPlay();
+            masterDeck_.store(s.outDeck, std::memory_order_relaxed);
+            syncMode_.store(1, std::memory_order_relaxed);
+            setDeckSyncEnabled(s.outDeck, false);
+            setDeckSyncEnabled(s.inDeck, true);
+        } else {
+            setDeckSyncEnabled(s.inDeck, false);
+        }
+        if (s.useOutLoopRescue && s.outLoopEndFrame > s.outLoopStartFrame) {
+            outD.rtSetLoop(s.outLoopStartFrame, s.outLoopEndFrame);
+        }
+        inD.setPitchSemiTones(s.inPitchSemiTones);
+        autoGainTrim_[s.inDeck].store(std::clamp(s.inGainTrim, 0.50f, 1.50f), std::memory_order_relaxed);
+        if (s.useStemsOut) {
+            outD.resetStemsNeutral();
+            if (outD.hasUserFullStems()) outD.setStemsActive(true);
+        }
+        if (s.useStemsIn) {
+            inD.resetStemsNeutral();
+            if (inD.hasUserFullStems()) inD.setStemsActive(true);
+        }
+    }
+
+    if (amStep.isRunning) {
+        const AutoMixSpec& s = amStep.activeSpec;
+        const AutoMixFrameTargets& t = amStep.targets;
+        DeckEngine& outD = deck(s.outDeck);
+        DeckEngine& inD = deck(s.inDeck);
+
+        if (t.triggerEchoInDeck) {
+            inD.rtSeekToFrame(s.inStartFrame);
+            inD.rtPlay();
+            setDeckSyncEnabled(s.inDeck, false);
+        }
+
+        crossfader_.store(t.crossfader, std::memory_order_relaxed);
+        eqLow_[s.outDeck].store(t.outEqLow, std::memory_order_relaxed);
+        eqMid_[s.outDeck].store(t.outEqMid, std::memory_order_relaxed);
+        eqHigh_[s.outDeck].store(t.outEqHigh, std::memory_order_relaxed);
+        eqKillMask_[s.outDeck].store(t.outLowKill ? 1u : 0u, std::memory_order_relaxed);
+        eqLow_[s.inDeck].store(t.inEqLow, std::memory_order_relaxed);
+        eqMid_[s.inDeck].store(t.inEqMid, std::memory_order_relaxed);
+        eqHigh_[s.inDeck].store(t.inEqHigh, std::memory_order_relaxed);
+        eqKillMask_[s.inDeck].store(t.inLowKill ? 1u : 0u, std::memory_order_relaxed);
+        filterVal_[s.outDeck].store(t.outFilter, std::memory_order_relaxed);
+        filterVal_[s.inDeck].store(t.inFilter, std::memory_order_relaxed);
+
+        if (t.outEchoEnabled) {
+            const float xFb = std::clamp((t.outEchoFeedback - 0.25f) / 0.58f, 0.0f, 1.0f);
+            fxType_[s.outDeck].store(1, std::memory_order_relaxed);
+            fxEnabled_[s.outDeck].store(true, std::memory_order_relaxed);
+            fxX_[s.outDeck].store(xFb, std::memory_order_relaxed);
+            fxY_[s.outDeck].store(t.outEchoWet, std::memory_order_relaxed);
+            fxBeatDiv_[s.outDeck].store(t.outEchoBeatDiv, std::memory_order_relaxed);
+            fxTargetMaster_[s.outDeck].store(false, std::memory_order_relaxed);
+        } else if (s.recipe == static_cast<int32_t>(AutoMixRecipeId::ECHO_OUT) ||
+                   s.recipe == static_cast<int32_t>(AutoMixRecipeId::STEM_DRUM_BRIDGE)) {
+            fxEnabled_[s.outDeck].store(false, std::memory_order_relaxed);
+            fxY_[s.outDeck].store(0.0f, std::memory_order_relaxed);
+        }
+
+        if (t.updateOutStems) {
+            for (int i = 0; i < 4; ++i) outD.setStemGain(i, t.outStemGains[i]);
+        }
+        if (t.updateInStems) {
+            for (int i = 0; i < 4; ++i) inD.setStemGain(i, t.inStemGains[i]);
+        }
+        if (t.applyOutTempoRamp) {
+            outD.setAutoTempoOverride(true, t.outTempoRatio);
+        }
+    }
+
+    if (amStep.justCompleted) {
+        const AutoMixSpec& s = amStep.activeSpec;
+        DeckEngine& outD = deck(s.outDeck);
+        DeckEngine& inD = deck(s.inDeck);
+        outD.rtPause();
+        outD.rtClearLoop();
+        outD.setAutoTempoOverride(false, 1.0f);
+        outD.resetStemsNeutral();
+        outD.rtClearWindowedStemsIfInternal();
+
+        eqLow_[s.outDeck].store(0.5f, std::memory_order_relaxed);
+        eqMid_[s.outDeck].store(0.5f, std::memory_order_relaxed);
+        eqHigh_[s.outDeck].store(0.5f, std::memory_order_relaxed);
+        eqKillMask_[s.outDeck].store(0u, std::memory_order_relaxed);
+        filterVal_[s.outDeck].store(0.5f, std::memory_order_relaxed);
+        fxType_[s.outDeck].store(0, std::memory_order_relaxed);
+        fxEnabled_[s.outDeck].store(false, std::memory_order_relaxed);
+        fxY_[s.outDeck].store(0.0f, std::memory_order_relaxed);
+
+        eqLow_[s.inDeck].store(0.5f, std::memory_order_relaxed);
+        eqMid_[s.inDeck].store(0.5f, std::memory_order_relaxed);
+        eqHigh_[s.inDeck].store(0.5f, std::memory_order_relaxed);
+        eqKillMask_[s.inDeck].store(0u, std::memory_order_relaxed);
+        filterVal_[s.inDeck].store(0.5f, std::memory_order_relaxed);
+        inD.resetStemsNeutral();
+        inD.rtClearWindowedStemsIfInternal();
+        inD.setAutoTempoOverride(false, 1.0f);
+        inD.setTempoSlider(0.0f);
+
+        masterDeck_.store(s.inDeck, std::memory_order_relaxed);
+        setDeckSyncEnabled(s.inDeck, false);
+        setDeckSyncEnabled(s.outDeck, false);
+        crossfader_.store(s.inDeck == 0 ? 0.0f : 1.0f, std::memory_order_relaxed);
+        // Retain autoGainTrim_[s.inDeck] and inD's pitchSemiTones until next track load
+    }
+
     const float xf = crossfader_.load(std::memory_order_relaxed);
-    const int curve = crossfaderCurve_.load(std::memory_order_relaxed);
+    // Force equal-power SMOOTH curve internally during active AutoMix so SHARP_CUT never slams +3 dB
+    const int curve = amStep.isRunning ? 0 : crossfaderCurve_.load(std::memory_order_relaxed);
     float xfGainA = 1.0f, xfGainB = 1.0f;
     computeCrossfaderGains(xf, curve, xfGainA, xfGainB);
 
-    const float volA = channelVol_[0].load(std::memory_order_relaxed);
-    const float volB = channelVol_[1].load(std::memory_order_relaxed);
+    const float targetTrimA = autoGainTrim_[0].load(std::memory_order_relaxed);
+    const float targetTrimB = autoGainTrim_[1].load(std::memory_order_relaxed);
+    const float volABase = channelVol_[0].load(std::memory_order_relaxed);
+    const float volBBase = channelVol_[1].load(std::memory_order_relaxed);
+    constexpr float kTrimSmoothAlpha = 0.001133f; // ~20 ms 1-pole @ 44.1 kHz
 
     const uint32_t kMaskA = eqKillMask_[0].load(std::memory_order_relaxed);
     const uint32_t kMaskB = eqKillMask_[1].load(std::memory_order_relaxed);
@@ -308,6 +485,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         for (int32_t i = 0; i < chunk; ++i) {
             const int32_t idxL = i * 2;
             const int32_t idxR = idxL + 1;
+
+            smoothedAutoTrim_[0] += (targetTrimA - smoothedAutoTrim_[0]) * kTrimSmoothAlpha;
+            smoothedAutoTrim_[1] += (targetTrimB - smoothedAutoTrim_[1]) * kTrimSmoothAlpha;
+            const float volA = volABase * smoothedAutoTrim_[0];
+            const float volB = volBBase * smoothedAutoTrim_[1];
 
             // Deck A: EQ -> Filter -> Pre-fader FX -> Channel Vol -> Crossfader
             float aL, aR;
@@ -387,7 +569,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
 }
 
 void AudioEngine::fillTelemetry(double* outArray, int length) const noexcept {
-    if (length < 29) return;
+    if (length < 37) return;
     const DeckTelemetrySnapshot a = deckA_.snapshotTelemetry();
     const DeckTelemetrySnapshot b = deckB_.snapshotTelemetry();
 
@@ -414,6 +596,17 @@ void AudioEngine::fillTelemetry(double* outArray, int length) const noexcept {
     outArray[26] = static_cast<double>(a.vuLeft);
     outArray[27] = static_cast<double>(b.vuLeft);
     outArray[28] = static_cast<double>(recordingFrames_.load(std::memory_order_relaxed));
+
+    const int outIdx = autoMix_.activeOutDeck();
+    const int inIdx = 1 - outIdx;
+    outArray[29] = static_cast<double>(autoMix_.state());
+    outArray[30] = static_cast<double>(autoMix_.progress());
+    outArray[31] = static_cast<double>(crossfader_.load(std::memory_order_relaxed));
+    outArray[32] = static_cast<double>(eqLow_[outIdx].load(std::memory_order_relaxed));
+    outArray[33] = static_cast<double>(eqLow_[inIdx].load(std::memory_order_relaxed));
+    outArray[34] = static_cast<double>(filterVal_[outIdx].load(std::memory_order_relaxed));
+    outArray[35] = static_cast<double>(filterVal_[inIdx].load(std::memory_order_relaxed));
+    outArray[36] = static_cast<double>(fxY_[outIdx].load(std::memory_order_relaxed));
 }
 
 } // namespace mixdeck

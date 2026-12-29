@@ -42,6 +42,8 @@ object OverlapAddProcessor {
         outputWavFiles: List<File>,
         nSamples: Int = N_SAMPLES,
         overlap: Int = OVERLAP,
+        startFrame: Long = 0L,
+        frameCount: Long = -1L,
         shouldCancel: () -> Boolean = { false },
         onProgress: (progress: Float, chunkIndex: Int, totalChunks: Int) -> Unit = { _, _, _ -> },
         inferChunk: (mixPlanar: FloatArray) -> FloatArray,
@@ -50,8 +52,14 @@ object OverlapAddProcessor {
         val stride = nSamples - overlap
         require(stride > overlap) { "Invalid overlap configuration" }
 
-        val totalFrames = (pcmFile.length() / AudioConstants.BYTES_PER_FRAME).toInt()
-        if (totalFrames <= 0) throw IllegalStateException("PCM cache is empty")
+        val fileFrames = pcmFile.length() / AudioConstants.BYTES_PER_FRAME
+        if (fileFrames <= 0L) throw IllegalStateException("PCM cache is empty")
+
+        val safeStart = startFrame.coerceIn(0L, fileFrames)
+        val remainingFrames = fileFrames - safeStart
+        val effectiveFramesLong = if (frameCount < 0L) remainingFrames else min(frameCount, remainingFrames)
+        val totalFrames = effectiveFramesLong.toInt()
+        if (totalFrames <= 0) throw IllegalStateException("Window slice is empty")
 
         val nChunks = if (totalFrames <= nSamples) {
             1
@@ -86,7 +94,7 @@ object OverlapAddProcessor {
                     // Clear and load planar stereo chunk [-1.0, 1.0]
                     mixPlanar.fill(0f)
                     val byteCount = clen * AudioConstants.BYTES_PER_FRAME
-                    raf.seek(start.toLong() * AudioConstants.BYTES_PER_FRAME)
+                    raf.seek((safeStart + start.toLong()) * AudioConstants.BYTES_PER_FRAME)
                     raf.readFully(pcmChunkBuf, 0, byteCount)
 
                     var off = 0
